@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "mrtklib_opt",
+    deps = [
+        "//dsp_core",
+        "//mrtklib/base:mrtklib_base",
+        "@rattle//library/std",
+    ],
+    visibility = ["//mrtklib:__subpackages__"],
+)
+
+rattle_test(
+    name = "mrtklib_opt_test",
+    size = "small",
+    crate = ":mrtklib_opt",
+)

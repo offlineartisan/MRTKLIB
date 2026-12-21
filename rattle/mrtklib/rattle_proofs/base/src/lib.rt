@@ -1,0 +1,1130 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Verified scalar baseline kernels for MRTKLIB GNSS linear algebra, LAMBDA ILS,
+//! and WGS84 coordinate transformations (`mrtklib_base`).
+//!
+//! Uses `dsp_core` exact binary64 primitives and `MaybeNan<f64>` throughout so every
+//! floating-point operation carries zero `NotNan` proof obligations while preserving
+//! exact IEEE-754 operation order (`0 ULP` parity vs portable C MRTKLIB).
+
+use core::num::MaybeNan;
+use dsp_core::{add64, div64, mul64, neg64, sub64};
+
+ghost { from native.List use get_or };
+
+const PI_MRTK: f64 = 3.1415926535897932;
+const RE_WGS84: f64 = 6378137.0;
+const FE_WGS84: f64 = 1.0 / 298.257223563;
+const LOOPMAX: usize = 10_000;
+const REDUCTION_MAX_STEPS: usize = 100_000;
+const ECEF2POS_MAX_ITERS: usize = 64;
+
+#[inline(always)]
+fn sqrt64(x: f64) -> f64 {
+    f64::from_bits(MaybeNan::<f64>::new(x).sqrt().to_bits())
+}
+
+#[inline(always)]
+fn sgn64(x: f64) -> f64 {
+    if x <= 0.0 { -1.0 } else { 1.0 }
+}
+
+#[inline(always)]
+fn round_half_up64(x: f64) -> f64 {
+    add64(x, 0.5).floor()
+}
+
+/// Column-major matrix multiply `C = alpha * op(A) * op(B) + beta * C`
+/// matching `mrtk_mat.c:matmul` (`tr_code`: 1=NN, 2=NT, 3=TN, 4=TT).
+pub fn matmul_base(
+    tr_code: u32,
+    n: usize,
+    k: usize,
+    m: usize,
+    alpha: f64,
+    a: &[f64],
+    b: &[f64],
+    beta: f64,
+    c: &mut [f64],
+)
+    requires {
+        (1 ≤ n) × (n ≤ 64)
+        × (1 ≤ k) × (k ≤ 64)
+        × (1 ≤ m) × (m ≤ 64)
+        × (n * m ≤ length a.now)
+        × (k * m ≤ length b.now)
+        × (n * k ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    let mut i: usize = 0;
+    while i < n {
+        let mut j: usize = 0;
+        while j < k {
+            let mut d: f64 = 0.0;
+            if tr_code == 1 {
+                let mut x1: usize = 0;
+                while x1 < m {
+                    d = add64(d, mul64(a[i + x1 * n], b[x1 + j * m]));
+                    x1 += 1;
+                }
+            } else if tr_code == 2 {
+                let mut x2: usize = 0;
+                while x2 < m {
+                    d = add64(d, mul64(a[i + x2 * n], b[j + x2 * k]));
+                    x2 += 1;
+                }
+            } else if tr_code == 3 {
+                let mut x3: usize = 0;
+                while x3 < m {
+                    d = add64(d, mul64(a[x3 + i * m], b[x3 + j * m]));
+                    x3 += 1;
+                }
+            } else {
+                let mut x4: usize = 0;
+                while x4 < m {
+                    d = add64(d, mul64(a[x4 + i * m], b[j + x4 * k]));
+                    x4 += 1;
+                }
+            }
+            let c_idx = i + j * n;
+            if beta == 0.0 {
+                c[c_idx] = mul64(alpha, d);
+            } else {
+                c[c_idx] = add64(mul64(alpha, d), mul64(beta, c[c_idx]));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+}
+
+/// LU decomposition with partial pivoting (`mrtk_mat.c:ludcmp`), column-major `n x n`.
+pub fn ludcmp_base(a: &mut [f64], n: usize, indx: &mut [usize]) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length a.old)
+        × (n ≤ length indx.old)
+    }
+    ensures len {
+        (length a.new ≡ length a.old)
+        × (length indx.new ≡ length indx.old)
+    }
+    ensures indx_bound {
+        result ≡ pos 0 → (p : ℕ) → p < n → get_or indx.new p 0 < n
+    }
+{
+    let mut vv: [f64; 32] = [0.0; 32];
+    let mut i0: usize = 0;
+    while i0 < n {
+        let mut big: f64 = 0.0;
+        let mut j0: usize = 0;
+        while j0 < n {
+            let tmp = a[i0 + j0 * n].abs();
+            if tmp > big {
+                big = tmp;
+            }
+            j0 += 1;
+        }
+        if big > 0.0 {
+            vv[i0] = div64(1.0, big);
+        } else {
+            return -1;
+        }
+        i0 += 1;
+    }
+
+    let mut j: usize = 0;
+    while j < n {
+        let mut i1: usize = 0;
+        while i1 < j {
+            let mut s = a[i1 + j * n];
+            let mut k1: usize = 0;
+            while k1 < i1 {
+                s = sub64(s, mul64(a[i1 + k1 * n], a[k1 + j * n]));
+                k1 += 1;
+            }
+            a[i1 + j * n] = s;
+            i1 += 1;
+        }
+
+        let mut big: f64 = 0.0;
+        let mut imax: usize = j;
+        let mut i2: usize = j;
+        while i2 < n {
+            let mut s = a[i2 + j * n];
+            let mut k2: usize = 0;
+            while k2 < j {
+                s = sub64(s, mul64(a[i2 + k2 * n], a[k2 + j * n]));
+                k2 += 1;
+            }
+            a[i2 + j * n] = s;
+            let tmp = mul64(vv[i2], s.abs());
+            if tmp >= big {
+                big = tmp;
+                imax = i2;
+            }
+            i2 += 1;
+        }
+
+        if j != imax {
+            let mut k3: usize = 0;
+            while k3 < n {
+                let idx1 = imax + k3 * n;
+                let idx2 = j + k3 * n;
+                let tmp = a[idx1];
+                a[idx1] = a[idx2];
+                a[idx2] = tmp;
+                k3 += 1;
+            }
+            vv[imax] = vv[j];
+        }
+        indx[j] = imax;
+        if a[j + j * n] == 0.0 {
+            return -1;
+        }
+        if j + 1 < n {
+            let tmp = div64(1.0, a[j + j * n]);
+            let mut i3: usize = j + 1;
+            while i3 < n {
+                a[i3 + j * n] = mul64(a[i3 + j * n], tmp);
+                i3 += 1;
+            }
+        }
+        j += 1;
+    }
+    0
+}
+
+/// LU back-substitution (`mrtk_mat.c:lubksb`), column-major `n x n`.
+pub fn lubksb_base(a: &[f64], n: usize, indx: &[usize], b: &mut [f64])
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length a.now)
+        × (n ≤ length indx.now)
+        × (n ≤ length b.old)
+        × ((p : ℕ) → p < n → get_or indx.now p 0 < n)
+    }
+    ensures { length b.new ≡ length b.old }
+{
+    let mut has_ii: bool = false;
+    let mut ii: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let ip = indx[i];
+        let mut s = b[ip];
+        b[ip] = b[i];
+        if has_ii {
+            let mut j1: usize = ii;
+            while j1 < i {
+                s = sub64(s, mul64(a[i + j1 * n], b[j1]));
+                j1 += 1;
+            }
+        } else if s != 0.0 {
+            has_ii = true;
+            ii = i;
+        }
+        b[i] = s;
+        i += 1;
+    }
+
+    let mut rem: usize = n;
+    while rem > 0 {
+        rem -= 1;
+        let ir = rem;
+        let mut s = b[ir];
+        let mut j2: usize = ir + 1;
+        while j2 < n {
+            s = sub64(s, mul64(a[ir + j2 * n], b[j2]));
+            j2 += 1;
+        }
+        b[ir] = div64(s, a[ir + ir * n]);
+    }
+}
+
+/// In-place `n x n` matrix inversion via LU decomposition (`mrtk_mat.c:matinv`).
+pub fn matinv_base(a: &mut [f64], n: usize) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length a.old)
+    }
+    ensures { length a.new ≡ length a.old }
+{
+    let nn = n * n;
+    let mut b: [f64; 1024] = [0.0; 1024];
+    let mut indx: [usize; 32] = [0; 32];
+    let mut ci: usize = 0;
+    while ci < nn {
+        b[ci] = a[ci];
+        ci += 1;
+    }
+    if ludcmp_base(&mut b, n, &mut indx) != 0 {
+        return -1;
+    }
+    let mut col: [f64; 32] = [0.0; 32];
+    let mut j: usize = 0;
+    while j < n {
+        let mut i0: usize = 0;
+        while i0 < n {
+            col[i0] = 0.0;
+            i0 += 1;
+        }
+        col[j] = 1.0;
+        lubksb_base(&b, n, &indx, &mut col);
+        let mut i1: usize = 0;
+        while i1 < n {
+            a[i1 + j * n] = col[i1];
+            i1 += 1;
+        }
+        j += 1;
+    }
+    0
+}
+
+/// Linear system solve `A * X = Y` (`trans == 0`) or `A^T * X = Y` (`trans != 0`).
+pub fn solve_base(
+    trans: u32,
+    a: &[f64],
+    y: &[f64],
+    n: usize,
+    m: usize,
+    x: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 32)
+        × (n * n ≤ length a.now)
+        × (n * m ≤ length y.now)
+        × (n * m ≤ length x.old)
+    }
+    ensures { length x.new ≡ length x.old }
+{
+    let nn = n * n;
+    let mut b: [f64; 1024] = [0.0; 1024];
+    let mut ci: usize = 0;
+    while ci < nn {
+        b[ci] = a[ci];
+        ci += 1;
+    }
+    let info = matinv_base(&mut b, n);
+    if info == 0 {
+        let tr_code: u32 = if trans == 0 { 1 } else { 3 };
+        matmul_base(tr_code, n, m, n, 1.0, &b, y, 0.0, x);
+    }
+    info
+}
+
+/// Weighted least squares `Q = (A * A^T)^{-1}`, `x = Q * (A * y)` (`mrtk_mat.c:lsq`).
+pub fn lsq_base(
+    a: &[f64],
+    y: &[f64],
+    n: usize,
+    m: usize,
+    x: &mut [f64],
+    q: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 64)
+        × (n * m ≤ length a.now)
+        × (m ≤ length y.now)
+        × (n ≤ length x.old)
+        × (n * n ≤ length q.old)
+    }
+    ensures {
+        (length x.new ≡ length x.old)
+        × (length q.new ≡ length q.old)
+    }
+{
+    if m < n {
+        return -1;
+    }
+    let mut ay: [f64; 32] = [0.0; 32];
+    matmul_base(1, n, 1, m, 1.0, a, y, 0.0, &mut ay);
+    matmul_base(2, n, n, m, 1.0, a, a, 0.0, q);
+    let info = matinv_base(q, n);
+    if info == 0 {
+        matmul_base(1, n, 1, n, 1.0, q, &ay, 0.0, x);
+    }
+    info
+}
+
+/// Inner Joseph-form EKF measurement update on compacted `n` active states and `m` measurements.
+pub fn filter_inner_base(
+    x: &[f64],
+    p: &[f64],
+    h: &[f64],
+    v: &[f64],
+    r: &[f64],
+    n: usize,
+    m: usize,
+    xp: &mut [f64],
+    pp: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 32)
+        × (n ≤ length x.now)
+        × (n * n ≤ length p.now)
+        × (n * m ≤ length h.now)
+        × (m ≤ length v.now)
+        × (m * m ≤ length r.now)
+        × (n ≤ length xp.old)
+        × (n * n ≤ length pp.old)
+    }
+    ensures {
+        (length xp.new ≡ length xp.old)
+        × (length pp.new ≡ length pp.old)
+    }
+{
+    let mut f: [f64; 1024] = [0.0; 1024];
+    let mut q: [f64; 1024] = [0.0; 1024];
+    let mut k: [f64; 1024] = [0.0; 1024];
+    let mut a: [f64; 1024] = [0.0; 1024];
+    let mut ap: [f64; 1024] = [0.0; 1024];
+
+    let mm = m * m;
+    let mut qi: usize = 0;
+    while qi < mm {
+        q[qi] = r[qi];
+        qi += 1;
+    }
+
+    let mut ai: usize = 0;
+    while ai < n {
+        a[ai + ai * n] = 1.0;
+        xp[ai] = x[ai];
+        ai += 1;
+    }
+
+    matmul_base(1, n, m, n, 1.0, p, h, 0.0, &mut f);
+    matmul_base(3, m, m, n, 1.0, h, &f, 1.0, &mut q);
+    let info = matinv_base(&mut q, m);
+    if info == 0 {
+        matmul_base(1, n, m, m, 1.0, &f, &q, 0.0, &mut k);
+        matmul_base(1, n, 1, m, 1.0, &k, v, 1.0, xp);
+        matmul_base(2, n, n, m, -1.0, &k, h, 1.0, &mut a);
+        matmul_base(1, n, n, n, 1.0, &a, p, 0.0, &mut ap);
+        matmul_base(2, n, n, n, 1.0, &ap, &a, 0.0, pp);
+        matmul_base(1, n, m, m, 1.0, &k, r, 0.0, &mut f);
+        matmul_base(2, n, n, m, 1.0, &f, &k, 1.0, pp);
+    }
+    info
+}
+
+/// Full Joseph-form Kalman filter measurement update with active-state compaction (`mrtk_mat.c:filter`).
+pub fn filter_base(
+    x: &mut [f64],
+    p: &mut [f64],
+    h: &[f64],
+    v: &[f64],
+    r: &[f64],
+    n: usize,
+    m: usize,
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 32)
+        × (n ≤ length x.old)
+        × (n * n ≤ length p.old)
+        × (n * m ≤ length h.now)
+        × (m ≤ length v.now)
+        × (m * m ≤ length r.now)
+    }
+    ensures {
+        (length x.new ≡ length x.old)
+        × (length p.new ≡ length p.old)
+    }
+{
+    let mut ix: [usize; 32] = [0; 32];
+    let mut k: usize = 0;
+    let mut si: usize = 0;
+    while si < n {
+        if x[si] != 0.0 && p[si + si * n] > 0.0 {
+            ix[k] = si;
+            k += 1;
+        }
+        si += 1;
+    }
+    if k == 0 {
+        return 0;
+    }
+
+    let mut x_: [f64; 32] = [0.0; 32];
+    let mut xp_: [f64; 32] = [0.0; 32];
+    let mut p_: [f64; 1024] = [0.0; 1024];
+    let mut pp_: [f64; 1024] = [0.0; 1024];
+    let mut h_: [f64; 1024] = [0.0; 1024];
+
+    let mut pi: usize = 0;
+    while pi < k {
+        let ixi = ix[pi];
+        x_[pi] = x[ixi];
+        let mut pj: usize = 0;
+        while pj < k {
+            let ixj = ix[pj];
+            p_[pi + pj * k] = p[ixi + ixj * n];
+            pj += 1;
+        }
+        let mut hj: usize = 0;
+        while hj < m {
+            h_[pi + hj * k] = h[ixi + hj * n];
+            hj += 1;
+        }
+        pi += 1;
+    }
+
+    let info = filter_inner_base(&x_, &p_, &h_, v, r, k, m, &mut xp_, &mut pp_);
+    if info == 0 {
+        let mut ui: usize = 0;
+        while ui < k {
+            let ixi = ix[ui];
+            x[ixi] = xp_[ui];
+            let mut uj: usize = 0;
+            while uj < k {
+                let ixj = ix[uj];
+                p[ixi + ixj * n] = pp_[ui + uj * k];
+                uj += 1;
+            }
+            ui += 1;
+        }
+    }
+    info
+}
+
+// ============================================================================
+// LAMBDA / MLAMBDA Integer Least Squares (`mrtk_lambda.c`)
+// ============================================================================
+
+/// LD factorization `Q = L^T * diag(D) * L` (`mrtk_lambda.c:LD`).
+pub fn ld_factor_base(n: usize, q: &[f64], l: &mut [f64], d: &mut [f64]) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length q.now)
+        × (n * n ≤ length l.old)
+        × (n ≤ length d.old)
+    }
+    ensures {
+        (length l.new ≡ length l.old)
+        × (length d.new ≡ length d.old)
+    }
+{
+    let nn = n * n;
+    let mut a: [f64; 1024] = [0.0; 1024];
+    let mut ci: usize = 0;
+    while ci < nn {
+        a[ci] = q[ci];
+        ci += 1;
+    }
+
+    let mut rem: usize = n;
+    while rem > 0 {
+        rem -= 1;
+        let i = rem;
+        let di = a[i + i * n];
+        d[i] = di;
+        if di <= 0.0 {
+            return -1;
+        }
+        let sq = sqrt64(di);
+        let mut j1: usize = 0;
+        while j1 <= i {
+            l[i + j1 * n] = div64(a[i + j1 * n], sq);
+            j1 += 1;
+        }
+        let mut j2: usize = 0;
+        while j2 < i {
+            let mut k2: usize = 0;
+            while k2 <= j2 {
+                a[j2 + k2 * n] = sub64(a[j2 + k2 * n], mul64(l[i + k2 * n], l[i + j2 * n]));
+                k2 += 1;
+            }
+            j2 += 1;
+        }
+        let diag = l[i + i * n];
+        let mut j3: usize = 0;
+        while j3 <= i {
+            l[i + j3 * n] = div64(l[i + j3 * n], diag);
+            j3 += 1;
+        }
+    }
+    0
+}
+
+/// Integer Gauss transformation on columns `j` and `i` of `L` and `Z` (`mrtk_lambda.c:gauss`).
+pub fn gauss_base(n: usize, l: &mut [f64], z: &mut [f64], i: usize, j: usize)
+    requires {
+        (2 ≤ n) × (n ≤ 32)
+        × (j < i) × (i < n)
+        × (n * n ≤ length l.old)
+        × (n * n ≤ length z.old)
+    }
+    ensures {
+        (length l.new ≡ length l.old)
+        × (length z.new ≡ length z.old)
+    }
+{
+    let muf = round_half_up64(l[i + j * n]);
+    if muf != 0.0 && muf == muf {
+        let mut k1: usize = i;
+        while k1 < n {
+            l[k1 + n * j] = sub64(l[k1 + n * j], mul64(muf, l[k1 + i * n]));
+            k1 += 1;
+        }
+        let mut k2: usize = 0;
+        while k2 < n {
+            z[k2 + n * j] = sub64(z[k2 + n * j], mul64(muf, z[k2 + i * n]));
+            k2 += 1;
+        }
+    }
+}
+
+/// Adjacent permutation step preserving `L^T * D * L` (`mrtk_lambda.c:perm`).
+pub fn perm_base(n: usize, l: &mut [f64], d: &mut [f64], j: usize, del: f64, z: &mut [f64])
+    requires {
+        (2 ≤ n) × (n ≤ 32)
+        × (j + 1 < n)
+        × (n * n ≤ length l.old)
+        × (n ≤ length d.old)
+        × (n * n ≤ length z.old)
+    }
+    ensures {
+        (length l.new ≡ length l.old)
+        × (length d.new ≡ length d.old)
+        × (length z.new ≡ length z.old)
+    }
+{
+    let eta = div64(d[j], del);
+    let lji = l[j + 1 + j * n];
+    let lam = div64(mul64(d[j + 1], lji), del);
+    d[j] = mul64(eta, d[j + 1]);
+    d[j + 1] = del;
+    let mut k1: usize = 0;
+    while k1 < j {
+        let a0 = l[j + k1 * n];
+        let a1 = l[j + 1 + k1 * n];
+        l[j + k1 * n] = add64(mul64(neg64(lji), a0), a1);
+        l[j + 1 + k1 * n] = add64(mul64(eta, a0), mul64(lam, a1));
+        k1 += 1;
+    }
+    l[j + 1 + j * n] = lam;
+    let mut k2: usize = j + 2;
+    while k2 < n {
+        let idx1 = k2 + j * n;
+        let idx2 = k2 + (j + 1) * n;
+        let tmp = l[idx1];
+        l[idx1] = l[idx2];
+        l[idx2] = tmp;
+        k2 += 1;
+    }
+    let mut k3: usize = 0;
+    while k3 < n {
+        let idx1 = k3 + j * n;
+        let idx2 = k3 + (j + 1) * n;
+        let tmp = z[idx1];
+        z[idx1] = z[idx2];
+        z[idx2] = tmp;
+        k3 += 1;
+    }
+}
+
+/// LAMBDA decorrelation reduction (`mrtk_lambda.c:reduction`).
+pub fn reduction_base(n: usize, l: &mut [f64], d: &mut [f64], z: &mut [f64])
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length l.old)
+        × (n ≤ length d.old)
+        × (n * n ≤ length z.old)
+    }
+    ensures {
+        (length l.new ≡ length l.old)
+        × (length d.new ≡ length d.old)
+        × (length z.new ≡ length z.old)
+    }
+{
+    if n < 2 {
+        return;
+    }
+    let mut j: usize = n - 2;
+    let mut k: usize = n - 2;
+    let mut active: bool = true;
+    let mut steps: usize = 0;
+    while active && steps < REDUCTION_MAX_STEPS {
+        if j <= k {
+            let mut i: usize = j + 1;
+            while i < n {
+                gauss_base(n, l, z, i, j);
+                i += 1;
+            }
+        }
+        let lj = l[j + 1 + j * n];
+        let del = add64(d[j], mul64(mul64(lj, lj), d[j + 1]));
+        if add64(del, 1e-6) < d[j + 1] {
+            perm_base(n, l, d, j, del, z);
+            k = j;
+            j = n - 2;
+        } else if j == 0 {
+            active = false;
+        } else {
+            j -= 1;
+        }
+        steps += 1;
+    }
+}
+
+/// Modified LAMBDA integer least-squares tree search (`mrtk_lambda.c:search`).
+pub fn search_base(
+    n: usize,
+    m: usize,
+    l: &[f64],
+    d: &[f64],
+    zs: &[f64],
+    zn: &mut [f64],
+    s: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 8)
+        × (n * n ≤ length l.now)
+        × (n ≤ length d.now)
+        × (n ≤ length zs.now)
+        × (n * m ≤ length zn.old)
+        × (m ≤ length s.old)
+    }
+    ensures {
+        (length zn.new ≡ length zn.old)
+        × (length s.new ≡ length s.old)
+    }
+{
+    let mut s_mat: [f64; 1024] = [0.0; 1024];
+    let mut dist: [f64; 32] = [0.0; 32];
+    let mut zb: [f64; 32] = [0.0; 32];
+    let mut z: [f64; 32] = [0.0; 32];
+    let mut step: [f64; 32] = [0.0; 32];
+
+    let mut nn: usize = 0;
+    let mut imax: usize = 0;
+    let mut maxdist: f64 = 1e99;
+
+    let mut k: usize = n - 1;
+    dist[k] = 0.0;
+    zb[k] = zs[k];
+    z[k] = round_half_up64(zb[k]);
+    let mut y = sub64(zb[k], z[k]);
+    step[k] = sgn64(y);
+
+    let mut c: usize = 0;
+    let mut done: bool = false;
+    while c < LOOPMAX && !done {
+        let newdist = add64(dist[k], div64(mul64(y, y), d[k]));
+        if newdist < maxdist {
+            if k != 0 {
+                k -= 1;
+                dist[k] = newdist;
+                let dz = sub64(z[k + 1], zb[k + 1]);
+                let mut i1: usize = 0;
+                while i1 <= k {
+                    s_mat[k + i1 * n] = add64(
+                        s_mat[k + 1 + i1 * n],
+                        mul64(dz, l[k + 1 + i1 * n]),
+                    );
+                    i1 += 1;
+                }
+                zb[k] = add64(zs[k], s_mat[k + k * n]);
+                z[k] = round_half_up64(zb[k]);
+                y = sub64(zb[k], z[k]);
+                step[k] = sgn64(y);
+            } else {
+                if nn < m {
+                    if nn == 0 || newdist > s[imax] {
+                        imax = nn;
+                    }
+                    let mut i2: usize = 0;
+                    while i2 < n {
+                        zn[i2 + nn * n] = z[i2];
+                        i2 += 1;
+                    }
+                    s[nn] = newdist;
+                    nn += 1;
+                } else {
+                    if newdist < s[imax] {
+                        let mut i3: usize = 0;
+                        while i3 < n {
+                            zn[i3 + imax * n] = z[i3];
+                            i3 += 1;
+                        }
+                        s[imax] = newdist;
+                        imax = 0;
+                        let mut i4: usize = 0;
+                        while i4 < m {
+                            if s[imax] < s[i4] {
+                                imax = i4;
+                            }
+                            i4 += 1;
+                        }
+                    }
+                    maxdist = s[imax];
+                }
+                z[0] = add64(z[0], step[0]);
+                y = sub64(zb[0], z[0]);
+                step[0] = sub64(neg64(step[0]), sgn64(step[0]));
+            }
+        } else if k == n - 1 {
+            done = true;
+        } else {
+            k += 1;
+            z[k] = add64(z[k], step[k]);
+            y = sub64(zb[k], z[k]);
+            step[k] = sub64(neg64(step[k]), sgn64(step[k]));
+        }
+        if !done {
+            c += 1;
+        }
+    }
+
+    let mut si: usize = 0;
+    while si + 1 < m {
+        let mut sj: usize = si + 1;
+        while sj < m {
+            if !(s[si] < s[sj]) {
+                let ts = s[si];
+                s[si] = s[sj];
+                s[sj] = ts;
+                let mut sk: usize = 0;
+                while sk < n {
+                    let idx1 = sk + si * n;
+                    let idx2 = sk + sj * n;
+                    let tz = zn[idx1];
+                    zn[idx1] = zn[idx2];
+                    zn[idx2] = tz;
+                    sk += 1;
+                }
+            }
+            sj += 1;
+        }
+        si += 1;
+    }
+
+    if c >= LOOPMAX { -1 } else { 0 }
+}
+
+/// Top-level LAMBDA Z-reduction (`mrtk_lambda.c:lambda_reduction`).
+pub fn lambda_reduction_base(n: usize, q: &[f64], z: &mut [f64]) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length q.now)
+        × (n * n ≤ length z.old)
+    }
+    ensures { length z.new ≡ length z.old }
+{
+    let mut l: [f64; 1024] = [0.0; 1024];
+    let mut d: [f64; 32] = [0.0; 32];
+    let nn = n * n;
+    let mut zi: usize = 0;
+    while zi < nn {
+        z[zi] = 0.0;
+        zi += 1;
+    }
+    let mut di: usize = 0;
+    while di < n {
+        z[di + di * n] = 1.0;
+        di += 1;
+    }
+    let info = ld_factor_base(n, q, &mut l, &mut d);
+    if info != 0 {
+        return info;
+    }
+    reduction_base(n, &mut l, &mut d, z);
+    0
+}
+
+/// Full LAMBDA / MLAMBDA integer least-squares solver (`mrtk_lambda.c:lambda`).
+pub fn lambda_base(
+    n: usize,
+    m: usize,
+    a: &[f64],
+    q: &[f64],
+    f: &mut [f64],
+    s: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 8)
+        × (n ≤ length a.now)
+        × (n * n ≤ length q.now)
+        × (n * m ≤ length f.old)
+        × (m ≤ length s.old)
+    }
+    ensures {
+        (length f.new ≡ length f.old)
+        × (length s.new ≡ length s.old)
+    }
+{
+    let mut l: [f64; 1024] = [0.0; 1024];
+    let mut d: [f64; 32] = [0.0; 32];
+    let mut z_mat: [f64; 1024] = [0.0; 1024];
+    let mut z_vec: [f64; 32] = [0.0; 32];
+    let mut e: [f64; 256] = [0.0; 256];
+
+    let mut di: usize = 0;
+    while di < n {
+        z_mat[di + di * n] = 1.0;
+        di += 1;
+    }
+
+    let mut info = ld_factor_base(n, q, &mut l, &mut d);
+    if info == 0 {
+        reduction_base(n, &mut l, &mut d, &mut z_mat);
+        matmul_base(3, n, 1, n, 1.0, &z_mat, a, 0.0, &mut z_vec);
+        info = search_base(n, m, &l, &d, &z_vec, &mut e, s);
+        if info == 0 {
+            info = solve_base(1, &z_mat, &e, n, m, f);
+        }
+    }
+    info
+}
+
+// ============================================================================
+// WGS84 Geodetic / ECEF / ENU Coordinate Transforms (`mrtk_coords.c`)
+// ============================================================================
+
+/// Geodetic `(lat, lon, h)` to ECEF `(x, y, z)` (`mrtk_coords.c:pos2ecef`).
+pub fn pos2ecef_base(pos: &[f64], r: &mut [f64])
+    requires { (3 ≤ length pos.now) × (3 ≤ length r.old) }
+    ensures { length r.new ≡ length r.old }
+{
+    let sinp = pos[0].sin();
+    let cosp = pos[0].cos();
+    let sinl = pos[1].sin();
+    let cosl = pos[1].cos();
+    let e2 = mul64(FE_WGS84, sub64(2.0, FE_WGS84));
+    let v = div64(RE_WGS84, sqrt64(sub64(1.0, mul64(mul64(e2, sinp), sinp))));
+    let vh = add64(v, pos[2]);
+    r[0] = mul64(mul64(vh, cosp), cosl);
+    r[1] = mul64(mul64(vh, cosp), sinl);
+    r[2] = mul64(add64(mul64(v, sub64(1.0, e2)), pos[2]), sinp);
+}
+
+/// ECEF `(x, y, z)` to geodetic `(lat, lon, h)` (`mrtk_coords.c:ecef2pos`).
+pub fn ecef2pos_base(r: &[f64], pos: &mut [f64])
+    requires { (3 ≤ length r.now) × (3 ≤ length pos.old) }
+    ensures { length pos.new ≡ length pos.old }
+{
+    let e2 = mul64(FE_WGS84, sub64(2.0, FE_WGS84));
+    let r2 = add64(mul64(r[1], r[1]), mul64(r[0], r[0]));
+    let mut z = r[2];
+    let mut zk: f64 = 0.0;
+    let mut v: f64 = RE_WGS84;
+    let mut iter: usize = 0;
+    while sub64(z, zk).abs() >= 1e-4 && iter < ECEF2POS_MAX_ITERS {
+        zk = z;
+        let sinp = div64(z, sqrt64(add64(r2, mul64(z, z))));
+        v = div64(RE_WGS84, sqrt64(sub64(1.0, mul64(mul64(e2, sinp), sinp))));
+        z = add64(r[2], mul64(mul64(v, e2), sinp));
+        iter += 1;
+    }
+    pos[0] = if r2 > 1e-12 {
+        div64(z, sqrt64(r2)).atan_nearest()
+    } else if r[2] > 0.0 {
+        div64(PI_MRTK, 2.0)
+    } else {
+        div64(neg64(PI_MRTK), 2.0)
+    };
+    pos[1] = if r2 > 1e-12 {
+        r[1].atan2_nearest(r[0])
+    } else {
+        0.0
+    };
+    pos[2] = sub64(sqrt64(add64(r2, mul64(z, z))), v);
+}
+
+/// Geodetic `(lat, lon, h)` to 3x3 column-major ECEF-to-ENU rotation (`mrtk_coords.c:xyz2enu`).
+pub fn xyz2enu_base(pos: &[f64], e: &mut [f64])
+    requires { (3 ≤ length pos.now) × (9 ≤ length e.old) }
+    ensures { length e.new ≡ length e.old }
+{
+    let sinp = pos[0].sin();
+    let cosp = pos[0].cos();
+    let sinl = pos[1].sin();
+    let cosl = pos[1].cos();
+    e[0] = neg64(sinl);
+    e[3] = cosl;
+    e[6] = 0.0;
+    e[1] = mul64(neg64(sinp), cosl);
+    e[4] = mul64(neg64(sinp), sinl);
+    e[7] = cosp;
+    e[2] = mul64(cosp, cosl);
+    e[5] = mul64(cosp, sinl);
+    e[8] = sinp;
+}
+
+/// Batch geodetic round-trip + ENU rotation over `n` points.
+pub fn coords_batch_base(
+    pos_in: &[f64],
+    ecef_out: &mut [f64],
+    pos_rt: &mut [f64],
+    enu_out: &mut [f64],
+    n: usize,
+)
+    requires {
+        (1 ≤ n) × (n ≤ 4096)
+        × (3 * n ≤ length pos_in.now)
+        × (3 * n ≤ length ecef_out.old)
+        × (3 * n ≤ length pos_rt.old)
+        × (9 * n ≤ length enu_out.old)
+    }
+    ensures {
+        (length ecef_out.new ≡ length ecef_out.old)
+        × (length pos_rt.new ≡ length pos_rt.old)
+        × (length enu_out.new ≡ length enu_out.old)
+    }
+{
+    let mut i: usize = 0;
+    while i < n {
+        let p_off = 3 * i;
+        let e_off = 9 * i;
+        let pin = [pos_in[p_off], pos_in[p_off + 1], pos_in[p_off + 2]];
+        let mut r = [0.0; 3];
+        let mut pr = [0.0; 3];
+        let mut e = [0.0; 9];
+        pos2ecef_base(&pin, &mut r);
+        ecef2pos_base(&r, &mut pr);
+        xyz2enu_base(&pin, &mut e);
+        ecef_out[p_off] = r[0];
+        ecef_out[p_off + 1] = r[1];
+        ecef_out[p_off + 2] = r[2];
+        pos_rt[p_off] = pr[0];
+        pos_rt[p_off + 1] = pr[1];
+        pos_rt[p_off + 2] = pr[2];
+        enu_out[e_off] = e[0];
+        enu_out[e_off + 1] = e[1];
+        enu_out[e_off + 2] = e[2];
+        enu_out[e_off + 3] = e[3];
+        enu_out[e_off + 4] = e[4];
+        enu_out[e_off + 5] = e[5];
+        enu_out[e_off + 6] = e[6];
+        enu_out[e_off + 7] = e[7];
+        enu_out[e_off + 8] = e[8];
+        i += 1;
+    }
+}
+
+/// Batch WGS84 ellipsoid algebra + iterative `ecef2pos` core over SoA trig inputs.
+pub fn coords_wgs84_batch_base(
+    h_in: &[f64],
+    sinp_in: &[f64],
+    cosp_in: &[f64],
+    sinl_in: &[f64],
+    cosl_in: &[f64],
+    ecef_out: &mut [f64],
+    z_over_r_out: &mut [f64],
+    r2_out: &mut [f64],
+    h_out: &mut [f64],
+    enu_out: &mut [f64],
+    n: usize,
+)
+    requires {
+        (1 ≤ n) × (n ≤ 4096)
+        × (n ≤ length h_in.now)
+        × (n ≤ length sinp_in.now)
+        × (n ≤ length cosp_in.now)
+        × (n ≤ length sinl_in.now)
+        × (n ≤ length cosl_in.now)
+        × (3 * n ≤ length ecef_out.old)
+        × (n ≤ length z_over_r_out.old)
+        × (n ≤ length r2_out.old)
+        × (n ≤ length h_out.old)
+        × (9 * n ≤ length enu_out.old)
+    }
+    ensures {
+        (length ecef_out.new ≡ length ecef_out.old)
+        × (length z_over_r_out.new ≡ length z_over_r_out.old)
+        × (length r2_out.new ≡ length r2_out.old)
+        × (length h_out.new ≡ length h_out.old)
+        × (length enu_out.new ≡ length enu_out.old)
+    }
+{
+    let e2 = mul64(FE_WGS84, sub64(2.0, FE_WGS84));
+    let one_m_e2 = sub64(1.0, e2);
+    let mut i: usize = 0;
+    while i < n {
+        let sp = sinp_in[i];
+        let cp = cosp_in[i];
+        let sl = sinl_in[i];
+        let cl = cosl_in[i];
+        let h = h_in[i];
+        let v = div64(RE_WGS84, sqrt64(sub64(1.0, mul64(mul64(e2, sp), sp))));
+        let vh = add64(v, h);
+        let rx = mul64(mul64(vh, cp), cl);
+        let ry = mul64(mul64(vh, cp), sl);
+        let rz = mul64(add64(mul64(v, one_m_e2), h), sp);
+        let p_off = 3 * i;
+        ecef_out[p_off] = rx;
+        ecef_out[p_off + 1] = ry;
+        ecef_out[p_off + 2] = rz;
+
+        let e_off = 9 * i;
+        enu_out[e_off] = neg64(sl);
+        enu_out[e_off + 3] = cl;
+        enu_out[e_off + 6] = 0.0;
+        enu_out[e_off + 1] = mul64(neg64(sp), cl);
+        enu_out[e_off + 4] = mul64(neg64(sp), sl);
+        enu_out[e_off + 7] = cp;
+        enu_out[e_off + 2] = mul64(cp, cl);
+        enu_out[e_off + 5] = mul64(cp, sl);
+        enu_out[e_off + 8] = sp;
+
+        let r2 = add64(mul64(ry, ry), mul64(rx, rx));
+        let mut z = rz;
+        let mut zk: f64 = 0.0;
+        let mut ve: f64 = RE_WGS84;
+        let mut iter: usize = 0;
+        while sub64(z, zk).abs() >= 1e-4 && iter < ECEF2POS_MAX_ITERS {
+            zk = z;
+            let sinp_e = div64(z, sqrt64(add64(r2, mul64(z, z))));
+            ve = div64(RE_WGS84, sqrt64(sub64(1.0, mul64(mul64(e2, sinp_e), sinp_e))));
+            z = add64(rz, mul64(mul64(ve, e2), sinp_e));
+            iter += 1;
+        }
+        r2_out[i] = r2;
+        z_over_r_out[i] = div64(z, sqrt64(r2));
+        h_out[i] = sub64(sqrt64(add64(r2, mul64(z, z))), ve);
+        i += 1;
+    }
+}
+
+#[test]
+fn test_mrtklib_base_kernels()
+    panics_only_if { ⊤ }
+{
+    // 2x2 matinv check: [[4, 2], [2, 3]]^-1 = [[3/8, -1/4], [-1/4, 1/2]]
+    let mut m2 = [4.0, 2.0, 2.0, 3.0];
+    assert_eq!(matinv_base(&mut m2, 2), 0);
+    assert!(sub64(m2[0], 0.375).abs() < 1e-12);
+    assert!(add64(m2[1], 0.25).abs() < 1e-12);
+    assert!(add64(m2[2], 0.25).abs() < 1e-12);
+    assert!(sub64(m2[3], 0.5).abs() < 1e-12);
+
+    // 2x2 LAMBDA check
+    let q = [4.0, 2.0, 2.0, 3.0];
+    let a = [1.1, -2.05];
+    let mut f = [0.0; 4];
+    let mut s = [0.0; 2];
+    assert_eq!(lambda_base(2, 2, &a, &q, &mut f, &mut s), 0);
+    assert_eq!(f[0], 1.0);
+    assert_eq!(f[1], -2.0);
+    assert!(s[0] <= s[1]);
+
+    // WGS84 round-trip check
+    let pos = [0.5, 1.0, 120.0];
+    let mut r = [0.0; 3];
+    let mut pr = [0.0; 3];
+    let mut enu = [0.0; 9];
+    pos2ecef_base(&pos, &mut r);
+    ecef2pos_base(&r, &mut pr);
+    xyz2enu_base(&pos, &mut enu);
+    assert!(sub64(pr[0], pos[0]).abs() < 1e-10);
+    assert!(sub64(pr[1], pos[1]).abs() < 1e-10);
+    assert!(sub64(pr[2], pos[2]).abs() < 1e-3);
+}

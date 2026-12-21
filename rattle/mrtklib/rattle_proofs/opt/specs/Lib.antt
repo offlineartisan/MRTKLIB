@@ -1,0 +1,33 @@
+-- Exact IEEE-754 binary64 SIMD specifications for optimized MRTKLIB AVX2 kernels.
+
+from Prim.Native.Nat use ℕ
+pub from Rattle.dsp_core.specs use clane_f64, lane_f64
+from RattleIeee.Arithmetic use add, div, mul, sqrt, sub
+pub from RattleIeee.Float use Float, binary64, canonical_nan, canonicalize
+
+-- Exact non-FMA multiply-accumulate step (0 ULP): acc + a * b.
+abbrev pub mrtk_mac64 : Float → Float → Float → Float
+mrtk_mac64 acc a b = add binary64 acc (mul binary64 a b)
+
+-- Exact non-FMA multiply-subtract step (0 ULP): acc - a * b.
+abbrev pub mrtk_msub64 : Float → Float → Float → Float
+mrtk_msub64 acc a b = sub binary64 acc (mul binary64 a b)
+
+-- Exact non-FMA affine combine (0 ULP): alpha * d + beta * c.
+abbrev pub mrtk_scale_add64 : Float → Float → Float → Float → Float
+mrtk_scale_add64 alpha d beta c = add binary64 (mul binary64 alpha d) (mul binary64 beta c)
+
+-- Exact WGS84 ecef2pos single-iteration update (0 ULP): (v, z_next).
+abbrev pub mrtk_wgs84_sinp64 : Float → Float → Float
+mrtk_wgs84_sinp64 r2 z = div binary64 z (sqrt binary64 (add binary64 r2 (mul binary64 z z)))
+
+abbrev pub mrtk_wgs84_v64 : Float → Float → Float → Float → Float → Float
+mrtk_wgs84_v64 r2 z e2 re one =
+    let s = mrtk_wgs84_sinp64 r2 z in
+    div binary64 re (sqrt binary64 (sub binary64 one (mul binary64 (mul binary64 e2 s) s)))
+
+abbrev pub mrtk_wgs84_znext64 : Float → Float → Float → Float → Float → Float → Float
+mrtk_wgs84_znext64 r2 rz z e2 re one =
+    let s = mrtk_wgs84_sinp64 r2 z in
+    let v = mrtk_wgs84_v64 r2 z e2 re one in
+    add binary64 rz (mul binary64 (mul binary64 v e2) s)

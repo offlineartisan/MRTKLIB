@@ -1,0 +1,1839 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Roofline-optimized AVX2 `f64x4` SIMD kernels for MRTKLIB (`mrtklib_opt`).
+//!
+//! - `matmul_opt`: 4x4 register-blocked AVX2 `f64x4` column-major `NN`/`NT`, plus
+//!   transposed-`A` AVX2 `TN`/`TT` (`0 ULP` exact `x = 0..m` accumulation order).
+//! - `matinv_opt`: zero-allocation AVX2 `f64x4` pivot-column LU + 4-column simultaneous
+//!   `lubksb_x4` back-substitution (`0 ULP`).
+//! - `lsq_opt` & `filter_opt`: zero-allocation AVX2 weighted least squares and Joseph-form EKF.
+//! - `ld_factor_opt`, `gauss_opt`, `perm_opt`, `reduction_opt`, `search_opt`, `lambda_opt`:
+//!   zero-allocation row-major transposed AVX2 `f64x4` LAMBDA factorization, reduction, and tree search.
+//! - `coords_batch_opt`: fused 4-wide AVX2 `f64x4` WGS84 `pos2ecef` + `ecef2pos` + `xyz2enu`
+//!   sharing trig evaluations (`sin`/`cos` computed once per point).
+
+use core::num::MaybeNan;
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+use dsp_core::{add64, div64, mul64, neg64, sub64};
+
+ghost { from native.List use get_or };
+
+const PI_MRTK: f64 = 3.1415926535897932;
+const RE_WGS84: f64 = 6378137.0;
+const FE_WGS84: f64 = 1.0 / 298.257223563;
+const LOOPMAX: usize = 10_000;
+const REDUCTION_MAX_STEPS: usize = 100_000;
+const ECEF2POS_MAX_ITERS: usize = 64;
+
+#[inline(always)]
+fn sqrt64(x: f64) -> f64 {
+    f64::from_bits(MaybeNan::<f64>::new(x).sqrt().to_bits())
+}
+
+#[inline(always)]
+fn sgn64(x: f64) -> f64 {
+    if x <= 0.0 { -1.0 } else { 1.0 }
+}
+
+#[inline(always)]
+fn round_half_up64(x: f64) -> f64 {
+    add64(x, 0.5).floor()
+}
+
+#[inline(always)]
+fn load4(s: &[f64], off: usize) -> f64x4
+    requires { off + 4 ≤ length s.now }
+{
+    unsafe { f64x4::from_slice_unchecked(s.split_at(off).1) }
+}
+
+#[inline(always)]
+fn store4(s: &mut [f64], off: usize, v: f64x4)
+    requires { off + 4 ≤ length s.old }
+    ensures { length s.new ≡ length s.old }
+{
+    unsafe { v.copy_to_slice_unchecked(s.split_at_mut(off).1) };
+}
+
+#[inline(always)]
+fn store3(s: &mut [f64], off: usize, v0: f64, v1: f64, v2: f64)
+    requires { off + 3 ≤ length s.old }
+    ensures { length s.new ≡ length s.old }
+{
+    s[off] = v0;
+    s[off + 1] = v1;
+    s[off + 2] = v2;
+}
+
+#[inline(always)]
+fn store9(
+    s: &mut [f64],
+    off: usize,
+    v0: f64,
+    v1: f64,
+    v2: f64,
+    v3: f64,
+    v4: f64,
+    v5: f64,
+    v6: f64,
+    v7: f64,
+    v8: f64,
+)
+    requires { off + 9 ≤ length s.old }
+    ensures { length s.new ≡ length s.old }
+{
+    store3(s, off, v0, v1, v2);
+    store3(s, off + 3, v3, v4, v5);
+    store3(s, off + 6, v6, v7, v8);
+}
+
+// ============================================================================
+// Proved lane-exact f64x4 SIMD primitives (0 ULP vs scalar)
+// ============================================================================
+
+#[inline(always)]
+pub fn mac_f64x4(acc: f64x4, a: f64x4, b: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.mrtk_mac64 (specs.lane_f64 acc l) (specs.lane_f64 a l) (specs.lane_f64 b l)
+    }
+{
+    let prod = a * b;
+    acc + prod
+}
+
+#[inline(always)]
+pub fn msub_f64x4(acc: f64x4, a: f64x4, b: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.mrtk_msub64 (specs.lane_f64 acc l) (specs.lane_f64 a l) (specs.lane_f64 b l)
+    }
+{
+    let prod = a * b;
+    acc - prod
+}
+
+#[inline(always)]
+pub fn scale_add_f64x4(alpha: f64x4, d: f64x4, beta: f64x4, c: f64x4) -> f64x4
+    ensures {
+        (l : ℕ) → l < 4 →
+            specs.clane_f64 result l
+            ≡ specs.mrtk_scale_add64
+                (specs.lane_f64 alpha l) (specs.lane_f64 d l)
+                (specs.lane_f64 beta l) (specs.lane_f64 c l)
+    }
+{
+    let ad = alpha * d;
+    let bc = beta * c;
+    ad + bc
+}
+
+#[inline(always)]
+pub fn wgs84_iter_f64x4(
+    r2: f64x4,
+    rz: f64x4,
+    z: f64x4,
+    e2: f64x4,
+    re: f64x4,
+    one: f64x4,
+) -> (f64x4, f64x4)
+    ensures {
+        (l : ℕ) → l < 4 →
+            (specs.clane_f64 result.0 l
+                ≡ specs.mrtk_wgs84_v64
+                    (specs.lane_f64 r2 l) (specs.lane_f64 z l)
+                    (specs.lane_f64 e2 l) (specs.lane_f64 re l) (specs.lane_f64 one l))
+            × (specs.clane_f64 result.1 l
+                ≡ specs.mrtk_wgs84_znext64
+                    (specs.lane_f64 r2 l) (specs.lane_f64 rz l) (specs.lane_f64 z l)
+                    (specs.lane_f64 e2 l) (specs.lane_f64 re l) (specs.lane_f64 one l))
+    }
+{
+    let zz = z * z;
+    let r2_zz = r2 + zz;
+    let hyp = r2_zz.sqrt();
+    let sinp = z / hyp;
+    let e2s = e2 * sinp;
+    let e2s2 = e2s * sinp;
+    let one_m = one - e2s2;
+    let den = one_m.sqrt();
+    let v = re / den;
+    let ve2 = v * e2;
+    let ve2s = ve2 * sinp;
+    let z_next = rz + ve2s;
+    (v, z_next)
+}
+
+// ============================================================================
+// 4x4 AVX2 f64x4 Matrix Multiplication (0 ULP exact)
+// ============================================================================
+
+#[inline(never)]
+pub fn matmul_nn_opt(
+    n: usize,
+    k: usize,
+    m: usize,
+    alpha: f64,
+    a: &[f64],
+    b: &[f64],
+    beta: f64,
+    c: &mut [f64],
+)
+    requires {
+        (1 ≤ n) × (n ≤ 64)
+        × (1 ≤ k) × (k ≤ 64)
+        × (1 ≤ m) × (m ≤ 64)
+        × (n * m ≤ length a.now)
+        × (k * m ≤ length b.now)
+        × (n * k ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    let alpha_v = f64x4::splat(alpha);
+    let beta_v = f64x4::splat(beta);
+    let zero_v = f64x4::splat(0.0);
+
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let mut j: usize = 0;
+        while j + 4 <= k {
+            let mut d0 = zero_v;
+            let mut d1 = zero_v;
+            let mut d2 = zero_v;
+            let mut d3 = zero_v;
+            let b0_base = j * m;
+            let b1_base = (j + 1) * m;
+            let b2_base = (j + 2) * m;
+            let b3_base = (j + 3) * m;
+            let mut x: usize = 0;
+            while x < m {
+                let va = load4(a, i + x * n);
+                d0 = mac_f64x4(d0, va, f64x4::splat(b[b0_base + x]));
+                d1 = mac_f64x4(d1, va, f64x4::splat(b[b1_base + x]));
+                d2 = mac_f64x4(d2, va, f64x4::splat(b[b2_base + x]));
+                d3 = mac_f64x4(d3, va, f64x4::splat(b[b3_base + x]));
+                x += 1;
+            }
+            let c0_off = i + j * n;
+            let c1_off = i + (j + 1) * n;
+            let c2_off = i + (j + 2) * n;
+            let c3_off = i + (j + 3) * n;
+            if beta == 0.0 {
+                store4(c, c0_off, alpha_v * d0);
+                store4(c, c1_off, alpha_v * d1);
+                store4(c, c2_off, alpha_v * d2);
+                store4(c, c3_off, alpha_v * d3);
+            } else {
+                let cv0 = load4(c, c0_off);
+                let cv1 = load4(c, c1_off);
+                let cv2 = load4(c, c2_off);
+                let cv3 = load4(c, c3_off);
+                store4(c, c0_off, scale_add_f64x4(alpha_v, d0, beta_v, cv0));
+                store4(c, c1_off, scale_add_f64x4(alpha_v, d1, beta_v, cv1));
+                store4(c, c2_off, scale_add_f64x4(alpha_v, d2, beta_v, cv2));
+                store4(c, c3_off, scale_add_f64x4(alpha_v, d3, beta_v, cv3));
+            }
+            j += 4;
+        }
+        let mut jt: usize = j;
+        while jt < k {
+            let mut d0 = zero_v;
+            let b_base = jt * m;
+            let mut xt: usize = 0;
+            while xt < m {
+                let va = load4(a, i + xt * n);
+                d0 = mac_f64x4(d0, va, f64x4::splat(b[b_base + xt]));
+                xt += 1;
+            }
+            let c_off = i + jt * n;
+            if beta == 0.0 {
+                store4(c, c_off, alpha_v * d0);
+            } else {
+                let cv = load4(c, c_off);
+                store4(c, c_off, scale_add_f64x4(alpha_v, d0, beta_v, cv));
+            }
+            jt += 1;
+        }
+        i += 4;
+    }
+
+    let mut it: usize = i;
+    while it < n {
+        let mut js: usize = 0;
+        while js < k {
+            let mut d: f64 = 0.0;
+            let b_base = js * m;
+            let mut xs: usize = 0;
+            while xs < m {
+                d = add64(d, mul64(a[it + xs * n], b[b_base + xs]));
+                xs += 1;
+            }
+            let c_idx = it + js * n;
+            if beta == 0.0 {
+                c[c_idx] = mul64(alpha, d);
+            } else {
+                c[c_idx] = add64(mul64(alpha, d), mul64(beta, c[c_idx]));
+            }
+            js += 1;
+        }
+        it += 1;
+    }
+}
+
+#[inline(never)]
+pub fn matmul_nt_opt(
+    n: usize,
+    k: usize,
+    m: usize,
+    alpha: f64,
+    a: &[f64],
+    b: &[f64],
+    beta: f64,
+    c: &mut [f64],
+)
+    requires {
+        (1 ≤ n) × (n ≤ 64)
+        × (1 ≤ k) × (k ≤ 64)
+        × (1 ≤ m) × (m ≤ 64)
+        × (n * m ≤ length a.now)
+        × (k * m ≤ length b.now)
+        × (n * k ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    let alpha_v = f64x4::splat(alpha);
+    let beta_v = f64x4::splat(beta);
+    let zero_v = f64x4::splat(0.0);
+
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let mut j: usize = 0;
+        while j + 4 <= k {
+            let mut d0 = zero_v;
+            let mut d1 = zero_v;
+            let mut d2 = zero_v;
+            let mut d3 = zero_v;
+            let mut x: usize = 0;
+            while x < m {
+                let va = load4(a, i + x * n);
+                let bx = j + x * k;
+                d0 = mac_f64x4(d0, va, f64x4::splat(b[bx]));
+                d1 = mac_f64x4(d1, va, f64x4::splat(b[bx + 1]));
+                d2 = mac_f64x4(d2, va, f64x4::splat(b[bx + 2]));
+                d3 = mac_f64x4(d3, va, f64x4::splat(b[bx + 3]));
+                x += 1;
+            }
+            let c0_off = i + j * n;
+            let c1_off = i + (j + 1) * n;
+            let c2_off = i + (j + 2) * n;
+            let c3_off = i + (j + 3) * n;
+            if beta == 0.0 {
+                store4(c, c0_off, alpha_v * d0);
+                store4(c, c1_off, alpha_v * d1);
+                store4(c, c2_off, alpha_v * d2);
+                store4(c, c3_off, alpha_v * d3);
+            } else {
+                let cv0 = load4(c, c0_off);
+                let cv1 = load4(c, c1_off);
+                let cv2 = load4(c, c2_off);
+                let cv3 = load4(c, c3_off);
+                store4(c, c0_off, scale_add_f64x4(alpha_v, d0, beta_v, cv0));
+                store4(c, c1_off, scale_add_f64x4(alpha_v, d1, beta_v, cv1));
+                store4(c, c2_off, scale_add_f64x4(alpha_v, d2, beta_v, cv2));
+                store4(c, c3_off, scale_add_f64x4(alpha_v, d3, beta_v, cv3));
+            }
+            j += 4;
+        }
+        let mut jt: usize = j;
+        while jt < k {
+            let mut d0 = zero_v;
+            let mut xt: usize = 0;
+            while xt < m {
+                let va = load4(a, i + xt * n);
+                d0 = mac_f64x4(d0, va, f64x4::splat(b[jt + xt * k]));
+                xt += 1;
+            }
+            let c_off = i + jt * n;
+            if beta == 0.0 {
+                store4(c, c_off, alpha_v * d0);
+            } else {
+                let cv = load4(c, c_off);
+                store4(c, c_off, scale_add_f64x4(alpha_v, d0, beta_v, cv));
+            }
+            jt += 1;
+        }
+        i += 4;
+    }
+
+    let mut it: usize = i;
+    while it < n {
+        let mut js: usize = 0;
+        while js < k {
+            let mut d: f64 = 0.0;
+            let mut xs: usize = 0;
+            while xs < m {
+                d = add64(d, mul64(a[it + xs * n], b[js + xs * k]));
+                xs += 1;
+            }
+            let c_idx = it + js * n;
+            if beta == 0.0 {
+                c[c_idx] = mul64(alpha, d);
+            } else {
+                c[c_idx] = add64(mul64(alpha, d), mul64(beta, c[c_idx]));
+            }
+            js += 1;
+        }
+        it += 1;
+    }
+}
+
+/// Dispatcher for AVX2 `matmul_opt` (`tr_code`: 1=NN, 2=NT, 3=TN, 4=TT).
+pub fn matmul_opt(
+    tr_code: u32,
+    n: usize,
+    k: usize,
+    m: usize,
+    alpha: f64,
+    a: &[f64],
+    b: &[f64],
+    beta: f64,
+    c: &mut [f64],
+)
+    requires {
+        (1 ≤ n) × (n ≤ 64)
+        × (1 ≤ k) × (k ≤ 64)
+        × (1 ≤ m) × (m ≤ 64)
+        × (n * m ≤ length a.now)
+        × (k * m ≤ length b.now)
+        × (n * k ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    if tr_code == 1 {
+        matmul_nn_opt(n, k, m, alpha, a, b, beta, c);
+    } else if tr_code == 2 {
+        matmul_nt_opt(n, k, m, alpha, a, b, beta, c);
+    } else if k < 4 {
+        // Small-k direct TN/TT path avoids zeroing a transpose buffer
+        let mut i: usize = 0;
+        while i < n {
+            let im = i * m;
+            let mut j: usize = 0;
+            while j < k {
+                let mut d: f64 = 0.0;
+                if tr_code == 3 {
+                    let jm = j * m;
+                    let mut x3: usize = 0;
+                    while x3 < m {
+                        d = add64(d, mul64(a[im + x3], b[jm + x3]));
+                        x3 += 1;
+                    }
+                } else {
+                    let mut x4: usize = 0;
+                    while x4 < m {
+                        d = add64(d, mul64(a[im + x4], b[j + x4 * k]));
+                        x4 += 1;
+                    }
+                }
+                let c_idx = i + j * n;
+                if beta == 0.0 {
+                    c[c_idx] = mul64(alpha, d);
+                } else {
+                    c[c_idx] = add64(mul64(alpha, d), mul64(beta, c[c_idx]));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+    } else if n <= 32 && m <= 32 {
+        let mut at_sm: [f64; 1024] = [0.0; 1024];
+        let mut tis: usize = 0;
+        while tis < n {
+            let mut txs: usize = 0;
+            while txs < m {
+                at_sm[tis + txs * n] = a[txs + tis * m];
+                txs += 1;
+            }
+            tis += 1;
+        }
+        if tr_code == 3 {
+            matmul_nn_opt(n, k, m, alpha, &at_sm, b, beta, c);
+        } else {
+            matmul_nt_opt(n, k, m, alpha, &at_sm, b, beta, c);
+        }
+    } else {
+        let mut at: [f64; 4096] = [0.0; 4096];
+        let mut ti: usize = 0;
+        while ti < n {
+            let mut tx: usize = 0;
+            while tx < m {
+                at[ti + tx * n] = a[tx + ti * m];
+                tx += 1;
+            }
+            ti += 1;
+        }
+        if tr_code == 3 {
+            matmul_nn_opt(n, k, m, alpha, &at, b, beta, c);
+        } else {
+            matmul_nt_opt(n, k, m, alpha, &at, b, beta, c);
+        }
+    }
+}
+
+// ============================================================================
+// AVX2 f64x4 LU Decomposition & 4-Column Back-Substitution (0 ULP exact)
+// ============================================================================
+
+#[inline(never)]
+pub fn ludcmp_opt(a: &mut [f64], n: usize, indx: &mut [usize]) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length a.old)
+        × (n ≤ length indx.old)
+    }
+    ensures len {
+        (length a.new ≡ length a.old)
+        × (length indx.new ≡ length indx.old)
+    }
+    ensures indx_bound {
+        result ≡ pos 0 → (p : ℕ) → p < n → get_or indx.new p 0 < n
+    }
+{
+    let mut vv: [f64; 32] = [0.0; 32];
+    let mut i0: usize = 0;
+    while i0 < n {
+        let mut big: f64 = 0.0;
+        let mut j0: usize = 0;
+        while j0 < n {
+            let tmp = a[i0 + j0 * n].abs();
+            if tmp > big {
+                big = tmp;
+            }
+            j0 += 1;
+        }
+        if big > 0.0 {
+            vv[i0] = div64(1.0, big);
+        } else {
+            return -1;
+        }
+        i0 += 1;
+    }
+
+    let mut j: usize = 0;
+    while j < n {
+        let jn = j * n;
+        let mut i1: usize = 0;
+        while i1 < j {
+            let mut s = a[i1 + jn];
+            let mut k1: usize = 0;
+            while k1 < i1 {
+                s = sub64(s, mul64(a[i1 + k1 * n], a[k1 + jn]));
+                k1 += 1;
+            }
+            a[i1 + jn] = s;
+            i1 += 1;
+        }
+
+        // Vectorized 4-row column update for i in j..n (exact k = 0..j order per row)
+        let mut big: f64 = 0.0;
+        let mut imax: usize = j;
+        let mut i2: usize = j;
+        while i2 + 4 <= n {
+            let mut sv = load4(a, i2 + jn);
+            let mut k2: usize = 0;
+            while k2 < j {
+                let aik = load4(a, i2 + k2 * n);
+                let akj = f64x4::splat(a[k2 + jn]);
+                sv = msub_f64x4(sv, aik, akj);
+                k2 += 1;
+            }
+            store4(a, i2 + jn, sv);
+            let arr = sv.to_array();
+            let t0 = mul64(vv[i2], arr[0].abs());
+            if t0 >= big { big = t0; imax = i2; }
+            let t1 = mul64(vv[i2 + 1], arr[1].abs());
+            if t1 >= big { big = t1; imax = i2 + 1; }
+            let t2 = mul64(vv[i2 + 2], arr[2].abs());
+            if t2 >= big { big = t2; imax = i2 + 2; }
+            let t3 = mul64(vv[i2 + 3], arr[3].abs());
+            if t3 >= big { big = t3; imax = i2 + 3; }
+            i2 += 4;
+        }
+        let mut i2t: usize = i2;
+        while i2t < n {
+            let mut s = a[i2t + jn];
+            let mut k2t: usize = 0;
+            while k2t < j {
+                s = sub64(s, mul64(a[i2t + k2t * n], a[k2t + jn]));
+                k2t += 1;
+            }
+            a[i2t + jn] = s;
+            let tmp = mul64(vv[i2t], s.abs());
+            if tmp >= big {
+                big = tmp;
+                imax = i2t;
+            }
+            i2t += 1;
+        }
+
+        if j != imax {
+            let mut k3: usize = 0;
+            while k3 < n {
+                let idx1 = imax + k3 * n;
+                let idx2 = j + k3 * n;
+                let tmp = a[idx1];
+                a[idx1] = a[idx2];
+                a[idx2] = tmp;
+                k3 += 1;
+            }
+            vv[imax] = vv[j];
+        }
+        indx[j] = imax;
+        if a[j + jn] == 0.0 {
+            return -1;
+        }
+        if j + 1 < n {
+            let tmp = div64(1.0, a[j + jn]);
+            let tmp_v = f64x4::splat(tmp);
+            let mut i3: usize = j + 1;
+            while i3 + 4 <= n {
+                let cur = load4(a, i3 + jn);
+                store4(a, i3 + jn, cur * tmp_v);
+                i3 += 4;
+            }
+            let mut i3t: usize = i3;
+            while i3t < n {
+                a[i3t + jn] = mul64(a[i3t + jn], tmp);
+                i3t += 1;
+            }
+        }
+        j += 1;
+    }
+    0
+}
+
+/// Simultaneous 4-column AVX2 LU back-substitution on row-major `[f64; 128]` (`rhs[4*r .. 4*r+4]`).
+#[inline(always)]
+pub fn lubksb_x4_opt(a: &[f64], n: usize, indx: &[usize], rhs: &mut [f64])
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length a.now)
+        × (n ≤ length indx.now)
+        × (4 * n ≤ length rhs.old)
+        × ((p : ℕ) → p < n → get_or indx.now p 0 < n)
+    }
+    ensures { length rhs.new ≡ length rhs.old }
+{
+    let mut has_ii: bool = false;
+    let mut ii: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let ip = indx[i];
+        let mut sv = load4(rhs, 4 * ip);
+        let cur = load4(rhs, 4 * i);
+        store4(rhs, 4 * ip, cur);
+        if has_ii {
+            let mut j1: usize = ii;
+            while j1 < i {
+                let aij = f64x4::splat(a[i + j1 * n]);
+                let bj = load4(rhs, 4 * j1);
+                sv = msub_f64x4(sv, aij, bj);
+                j1 += 1;
+            }
+        } else {
+            let arr = sv.to_array();
+            if arr[0] != 0.0 || arr[1] != 0.0 || arr[2] != 0.0 || arr[3] != 0.0 {
+                has_ii = true;
+                ii = i;
+            }
+        }
+        store4(rhs, 4 * i, sv);
+        i += 1;
+    }
+
+    let mut rem: usize = n;
+    while rem > 0 {
+        rem -= 1;
+        let ir = rem;
+        let mut sv = load4(rhs, 4 * ir);
+        let mut j2: usize = ir + 1;
+        while j2 < n {
+            let aij = f64x4::splat(a[ir + j2 * n]);
+            let bj = load4(rhs, 4 * j2);
+            sv = msub_f64x4(sv, aij, bj);
+            j2 += 1;
+        }
+        let diag = f64x4::splat(a[ir + ir * n]);
+        store4(rhs, 4 * ir, sv / diag);
+    }
+}
+
+/// In-place AVX2 `n x n` matrix inversion via LU + 4-column simultaneous back-substitution.
+#[inline(never)]
+pub fn matinv_opt(a: &mut [f64], n: usize) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length a.old)
+    }
+    ensures { length a.new ≡ length a.old }
+{
+    let nn = n * n;
+    let mut b: [f64; 1024] = [0.0; 1024];
+    let mut indx: [usize; 32] = [0; 32];
+    let mut ci: usize = 0;
+    while ci + 4 <= nn {
+        store4(&mut b, ci, load4(a, ci));
+        ci += 4;
+    }
+    let mut cit: usize = ci;
+    while cit < nn {
+        b[cit] = a[cit];
+        cit += 1;
+    }
+
+    if ludcmp_opt(&mut b, n, &mut indx) != 0 {
+        return -1;
+    }
+
+    let mut rhs: [f64; 128] = [0.0; 128];
+    let mut j: usize = 0;
+    while j + 4 <= n {
+        let mut r0: usize = 0;
+        let zero_v = f64x4::splat(0.0);
+        while r0 < n {
+            store4(&mut rhs, 4 * r0, zero_v);
+            r0 += 1;
+        }
+        rhs[4 * j] = 1.0;
+        rhs[4 * (j + 1) + 1] = 1.0;
+        rhs[4 * (j + 2) + 2] = 1.0;
+        rhs[4 * (j + 3) + 3] = 1.0;
+        lubksb_x4_opt(&b, n, &indx, &mut rhs);
+        let c0 = j * n;
+        let c1 = (j + 1) * n;
+        let c2 = (j + 2) * n;
+        let c3 = (j + 3) * n;
+        let mut r1: usize = 0;
+        while r1 < n {
+            a[c0 + r1] = rhs[4 * r1];
+            a[c1 + r1] = rhs[4 * r1 + 1];
+            a[c2 + r1] = rhs[4 * r1 + 2];
+            a[c3 + r1] = rhs[4 * r1 + 3];
+            r1 += 1;
+        }
+        j += 4;
+    }
+
+    let mut col: [f64; 32] = [0.0; 32];
+    let mut jt: usize = j;
+    while jt < n {
+        let mut r2: usize = 0;
+        while r2 < n {
+            col[r2] = 0.0;
+            r2 += 1;
+        }
+        col[jt] = 1.0;
+        mrtklib_base::lubksb_base(&b, n, &indx, &mut col);
+        let c_off = jt * n;
+        let mut r3: usize = 0;
+        while r3 < n {
+            a[c_off + r3] = col[r3];
+            r3 += 1;
+        }
+        jt += 1;
+    }
+    0
+}
+
+/// Optimized linear system solve `A * X = Y` (`trans == 0`) or `A^T * X = Y` (`trans != 0`).
+pub fn solve_opt(
+    trans: u32,
+    a: &[f64],
+    y: &[f64],
+    n: usize,
+    m: usize,
+    x: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 32)
+        × (n * n ≤ length a.now)
+        × (n * m ≤ length y.now)
+        × (n * m ≤ length x.old)
+    }
+    ensures { length x.new ≡ length x.old }
+{
+    let nn = n * n;
+    let mut b: [f64; 1024] = [0.0; 1024];
+    let mut ci: usize = 0;
+    while ci + 4 <= nn {
+        store4(&mut b, ci, load4(a, ci));
+        ci += 4;
+    }
+    let mut cit: usize = ci;
+    while cit < nn {
+        b[cit] = a[cit];
+        cit += 1;
+    }
+    let info = matinv_opt(&mut b, n);
+    if info == 0 {
+        let tr_code: u32 = if trans == 0 { 1 } else { 3 };
+        matmul_opt(tr_code, n, m, n, 1.0, &b, y, 0.0, x);
+    }
+    info
+}
+
+/// Optimized weighted least squares (`lsq_16x48`).
+#[inline(never)]
+pub fn lsq_opt(
+    a: &[f64],
+    y: &[f64],
+    n: usize,
+    m: usize,
+    x: &mut [f64],
+    q: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 64)
+        × (n * m ≤ length a.now)
+        × (m ≤ length y.now)
+        × (n ≤ length x.old)
+        × (n * n ≤ length q.old)
+    }
+    ensures {
+        (length x.new ≡ length x.old)
+        × (length q.new ≡ length q.old)
+    }
+{
+    if m < n {
+        return -1;
+    }
+    let mut ay: [f64; 32] = [0.0; 32];
+    matmul_nn_opt(n, 1, m, 1.0, a, y, 0.0, &mut ay);
+    matmul_nt_opt(n, n, m, 1.0, a, a, 0.0, q);
+    let info = matinv_opt(q, n);
+    if info == 0 {
+        matmul_nn_opt(n, 1, n, 1.0, q, &ay, 0.0, x);
+    }
+    info
+}
+
+/// Optimized inner Joseph-form EKF measurement update (`kf_32x16`).
+#[inline(never)]
+pub fn filter_inner_opt(
+    x: &[f64],
+    p: &[f64],
+    h: &[f64],
+    v: &[f64],
+    r: &[f64],
+    n: usize,
+    m: usize,
+    xp: &mut [f64],
+    pp: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 32)
+        × (n ≤ length x.now)
+        × (n * n ≤ length p.now)
+        × (n * m ≤ length h.now)
+        × (m ≤ length v.now)
+        × (m * m ≤ length r.now)
+        × (n ≤ length xp.old)
+        × (n * n ≤ length pp.old)
+    }
+    ensures {
+        (length xp.new ≡ length xp.old)
+        × (length pp.new ≡ length pp.old)
+    }
+{
+    let mut f: [f64; 1024] = [0.0; 1024];
+    let mut q: [f64; 1024] = [0.0; 1024];
+    let mut k: [f64; 1024] = [0.0; 1024];
+    let mut a: [f64; 1024] = [0.0; 1024];
+    let mut ap: [f64; 1024] = [0.0; 1024];
+
+    let mm = m * m;
+    let mut qi: usize = 0;
+    while qi + 4 <= mm {
+        store4(&mut q, qi, load4(r, qi));
+        qi += 4;
+    }
+    let mut qit: usize = qi;
+    while qit < mm {
+        q[qit] = r[qit];
+        qit += 1;
+    }
+
+    let mut ai: usize = 0;
+    while ai < n {
+        a[ai + ai * n] = 1.0;
+        xp[ai] = x[ai];
+        ai += 1;
+    }
+
+    matmul_nn_opt(n, m, n, 1.0, p, h, 0.0, &mut f);
+    matmul_opt(3, m, m, n, 1.0, h, &f, 1.0, &mut q);
+    let info = matinv_opt(&mut q, m);
+    if info == 0 {
+        matmul_nn_opt(n, m, m, 1.0, &f, &q, 0.0, &mut k);
+        matmul_nn_opt(n, 1, m, 1.0, &k, v, 1.0, xp);
+        matmul_nt_opt(n, n, m, -1.0, &k, h, 1.0, &mut a);
+        matmul_nn_opt(n, n, n, 1.0, &a, p, 0.0, &mut ap);
+        matmul_nt_opt(n, n, n, 1.0, &ap, &a, 0.0, pp);
+        matmul_nn_opt(n, m, m, 1.0, &k, r, 0.0, &mut f);
+        matmul_nt_opt(n, n, m, 1.0, &f, &k, 1.0, pp);
+    }
+    info
+}
+
+/// Full AVX2 Joseph-form EKF measurement update with active-state compaction.
+#[inline(never)]
+pub fn filter_opt(
+    x: &mut [f64],
+    p: &mut [f64],
+    h: &[f64],
+    v: &[f64],
+    r: &[f64],
+    n: usize,
+    m: usize,
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 32)
+        × (n ≤ length x.old)
+        × (n * n ≤ length p.old)
+        × (n * m ≤ length h.now)
+        × (m ≤ length v.now)
+        × (m * m ≤ length r.now)
+    }
+    ensures {
+        (length x.new ≡ length x.old)
+        × (length p.new ≡ length p.old)
+    }
+{
+    let mut ix: [usize; 32] = [0; 32];
+    let mut k: usize = 0;
+    let mut si: usize = 0;
+    while si < n {
+        if x[si] != 0.0 && p[si + si * n] > 0.0 {
+            ix[k] = si;
+            k += 1;
+        }
+        si += 1;
+    }
+    if k == 0 {
+        return 0;
+    }
+
+    let mut x_: [f64; 32] = [0.0; 32];
+    let mut xp_: [f64; 32] = [0.0; 32];
+    let mut p_: [f64; 1024] = [0.0; 1024];
+    let mut pp_: [f64; 1024] = [0.0; 1024];
+    let mut h_: [f64; 1024] = [0.0; 1024];
+
+    let mut pi: usize = 0;
+    while pi < k {
+        let ixi = ix[pi];
+        x_[pi] = x[ixi];
+        let mut pj: usize = 0;
+        while pj < k {
+            let ixj = ix[pj];
+            p_[pi + pj * k] = p[ixi + ixj * n];
+            pj += 1;
+        }
+        let mut hj: usize = 0;
+        while hj < m {
+            h_[pi + hj * k] = h[ixi + hj * n];
+            hj += 1;
+        }
+        pi += 1;
+    }
+
+    let info = filter_inner_opt(&x_, &p_, &h_, v, r, k, m, &mut xp_, &mut pp_);
+    if info == 0 {
+        let mut ui: usize = 0;
+        while ui < k {
+            let ixi = ix[ui];
+            x[ixi] = xp_[ui];
+            let mut uj: usize = 0;
+            while uj < k {
+                let ixj = ix[uj];
+                p[ixi + ixj * n] = pp_[ui + uj * k];
+                uj += 1;
+            }
+            ui += 1;
+        }
+    }
+    info
+}
+
+// ============================================================================
+// AVX2 f64x4 LAMBDA / MLAMBDA Integer Least Squares (0 ULP exact)
+// ============================================================================
+
+/// Row-major transposed AVX2 `f64x4` LD factorization `Q = L^T * diag(D) * L`.
+#[inline(never)]
+pub fn ld_factor_opt(n: usize, q: &[f64], l: &mut [f64], d: &mut [f64]) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length q.now)
+        × (n * n ≤ length l.old)
+        × (n ≤ length d.old)
+    }
+    ensures {
+        (length l.new ≡ length l.old)
+        × (length d.new ≡ length d.old)
+    }
+{
+    // Store A transposed: a_t[k + j * n] = q[j + k * n] for contiguous AVX2 rank-1 updates
+    let mut a_t: [f64; 1024] = [0.0; 1024];
+    let mut r0: usize = 0;
+    while r0 < n {
+        let mut c0: usize = 0;
+        while c0 <= r0 {
+            a_t[c0 + r0 * n] = q[r0 + c0 * n];
+            c0 += 1;
+        }
+        r0 += 1;
+    }
+
+    let mut row_l: [f64; 32] = [0.0; 32];
+    let mut rem: usize = n;
+    while rem > 0 {
+        rem -= 1;
+        let i = rem;
+        let in_off = i * n;
+        let di = a_t[in_off + i];
+        d[i] = di;
+        if di <= 0.0 {
+            return -1;
+        }
+        let sq = sqrt64(di);
+        let sq_v = f64x4::splat(sq);
+        let mut j1: usize = 0;
+        while j1 + 4 <= i + 1 {
+            let av = load4(&a_t, in_off + j1);
+            store4(&mut row_l, j1, av / sq_v);
+            j1 += 4;
+        }
+        let mut j1t: usize = j1;
+        while j1t <= i {
+            row_l[j1t] = div64(a_t[in_off + j1t], sq);
+            j1t += 1;
+        }
+
+        let mut j2: usize = 0;
+        while j2 < i {
+            let j2n = j2 * n;
+            let lj = row_l[j2];
+            let lj_v = f64x4::splat(lj);
+            let mut k2: usize = 0;
+            while k2 + 4 <= j2 + 1 {
+                let av = load4(&a_t, j2n + k2);
+                let lv = load4(&row_l, k2);
+                store4(&mut a_t, j2n + k2, msub_f64x4(av, lv, lj_v));
+                k2 += 4;
+            }
+            let mut k2t: usize = k2;
+            while k2t <= j2 {
+                a_t[j2n + k2t] = sub64(a_t[j2n + k2t], mul64(row_l[k2t], lj));
+                k2t += 1;
+            }
+            j2 += 1;
+        }
+
+        let diag = row_l[i];
+        let diag_v = f64x4::splat(diag);
+        let mut j3: usize = 0;
+        while j3 + 4 <= i + 1 {
+            let lv = load4(&row_l, j3);
+            store4(&mut row_l, j3, lv / diag_v);
+            j3 += 4;
+        }
+        let mut j3t: usize = j3;
+        while j3t <= i {
+            row_l[j3t] = div64(row_l[j3t], diag);
+            j3t += 1;
+        }
+        let mut j4: usize = 0;
+        while j4 <= i {
+            l[i + j4 * n] = row_l[j4];
+            j4 += 1;
+        }
+    }
+    0
+}
+
+/// AVX2 `f64x4` Gauss integer column elimination on `L` and `Z`.
+#[inline(always)]
+pub fn gauss_opt(n: usize, l: &mut [f64], z: &mut [f64], i: usize, j: usize)
+    requires {
+        (2 ≤ n) × (n ≤ 32)
+        × (j < i) × (i < n)
+        × (n * n ≤ length l.old)
+        × (n * n ≤ length z.old)
+    }
+    ensures {
+        (length l.new ≡ length l.old)
+        × (length z.new ≡ length z.old)
+    }
+{
+    let muf = round_half_up64(l[i + j * n]);
+    if muf != 0.0 && muf == muf {
+        let muf_v = f64x4::splat(muf);
+        let jn = j * n;
+        let in_off = i * n;
+        let mut k1: usize = i;
+        while k1 + 4 <= n {
+            let lj = load4(l, jn + k1);
+            let li = load4(l, in_off + k1);
+            store4(l, jn + k1, msub_f64x4(lj, muf_v, li));
+            k1 += 4;
+        }
+        let mut k1t: usize = k1;
+        while k1t < n {
+            l[jn + k1t] = sub64(l[jn + k1t], mul64(muf, l[in_off + k1t]));
+            k1t += 1;
+        }
+        let mut k2: usize = 0;
+        while k2 + 4 <= n {
+            let zj = load4(z, jn + k2);
+            let zi = load4(z, in_off + k2);
+            store4(z, jn + k2, msub_f64x4(zj, muf_v, zi));
+            k2 += 4;
+        }
+        let mut k2t: usize = k2;
+        while k2t < n {
+            z[jn + k2t] = sub64(z[jn + k2t], mul64(muf, z[in_off + k2t]));
+            k2t += 1;
+        }
+    }
+}
+
+/// AVX2 `f64x4` adjacent permutation swap preserving `L^T * D * L`.
+#[inline(always)]
+pub fn perm_opt(n: usize, l: &mut [f64], d: &mut [f64], j: usize, del: f64, z: &mut [f64])
+    requires {
+        (2 ≤ n) × (n ≤ 32)
+        × (j + 1 < n)
+        × (n * n ≤ length l.old)
+        × (n ≤ length d.old)
+        × (n * n ≤ length z.old)
+    }
+    ensures {
+        (length l.new ≡ length l.old)
+        × (length d.new ≡ length d.old)
+        × (length z.new ≡ length z.old)
+    }
+{
+    let jn = j * n;
+    let j1n = (j + 1) * n;
+    let eta = div64(d[j], del);
+    let lji = l[j + 1 + jn];
+    let lam = div64(mul64(d[j + 1], lji), del);
+    d[j] = mul64(eta, d[j + 1]);
+    d[j + 1] = del;
+    let nlji = neg64(lji);
+    let mut k1: usize = 0;
+    while k1 < j {
+        let kn = k1 * n;
+        let a0 = l[j + kn];
+        let a1 = l[j + 1 + kn];
+        l[j + kn] = add64(mul64(nlji, a0), a1);
+        l[j + 1 + kn] = add64(mul64(eta, a0), mul64(lam, a1));
+        k1 += 1;
+    }
+    l[j + 1 + jn] = lam;
+
+    let mut k2: usize = j + 2;
+    while k2 + 4 <= n {
+        let v0 = load4(l, jn + k2);
+        let v1 = load4(l, j1n + k2);
+        store4(l, jn + k2, v1);
+        store4(l, j1n + k2, v0);
+        k2 += 4;
+    }
+    let mut k2t: usize = k2;
+    while k2t < n {
+        let tmp = l[jn + k2t];
+        l[jn + k2t] = l[j1n + k2t];
+        l[j1n + k2t] = tmp;
+        k2t += 1;
+    }
+
+    let mut k3: usize = 0;
+    while k3 + 4 <= n {
+        let v0 = load4(z, jn + k3);
+        let v1 = load4(z, j1n + k3);
+        store4(z, jn + k3, v1);
+        store4(z, j1n + k3, v0);
+        k3 += 4;
+    }
+    let mut k3t: usize = k3;
+    while k3t < n {
+        let tmp = z[jn + k3t];
+        z[jn + k3t] = z[j1n + k3t];
+        z[j1n + k3t] = tmp;
+        k3t += 1;
+    }
+}
+
+/// Optimized LAMBDA decorrelation reduction.
+#[inline(never)]
+pub fn reduction_opt(n: usize, l: &mut [f64], d: &mut [f64], z: &mut [f64])
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length l.old)
+        × (n ≤ length d.old)
+        × (n * n ≤ length z.old)
+    }
+    ensures {
+        (length l.new ≡ length l.old)
+        × (length d.new ≡ length d.old)
+        × (length z.new ≡ length z.old)
+    }
+{
+    if n < 2 {
+        return;
+    }
+    let mut j: usize = n - 2;
+    let mut k: usize = n - 2;
+    let mut active: bool = true;
+    let mut steps: usize = 0;
+    while active && steps < REDUCTION_MAX_STEPS {
+        if j <= k {
+            let mut i: usize = j + 1;
+            while i < n {
+                gauss_opt(n, l, z, i, j);
+                i += 1;
+            }
+        }
+        let lj = l[j + 1 + j * n];
+        let del = add64(d[j], mul64(mul64(lj, lj), d[j + 1]));
+        if add64(del, 1e-6) < d[j + 1] {
+            perm_opt(n, l, d, j, del, z);
+            k = j;
+            j = n - 2;
+        } else if j == 0 {
+            active = false;
+        } else {
+            j -= 1;
+        }
+        steps += 1;
+    }
+}
+
+/// Row-major transposed AVX2 `f64x4` LAMBDA tree search (`0 ULP` exact).
+#[inline(never)]
+pub fn search_opt(
+    n: usize,
+    m: usize,
+    l: &[f64],
+    d: &[f64],
+    zs: &[f64],
+    zn: &mut [f64],
+    s: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 8)
+        × (n * n ≤ length l.now)
+        × (n ≤ length d.now)
+        × (n ≤ length zs.now)
+        × (n * m ≤ length zn.old)
+        × (m ≤ length s.old)
+    }
+    ensures {
+        (length zn.new ≡ length zn.old)
+        × (length s.new ≡ length s.old)
+    }
+{
+    // Transpose L once: lt[i + row * n] = l[row + i * n] so every tree descent
+    // `st[k*n + 0..=k] = st[(k+1)*n + 0..=k] + dz * lt[(k+1)*n + 0..=k]` is unit-stride AVX2!
+    let mut lt: [f64; 1024] = [0.0; 1024];
+    let mut tr: usize = 0;
+    while tr < n {
+        let mut tc: usize = 0;
+        while tc <= tr {
+            lt[tc + tr * n] = l[tr + tc * n];
+            tc += 1;
+        }
+        tr += 1;
+    }
+
+    let mut st: [f64; 1024] = [0.0; 1024];
+    let mut dist: [f64; 32] = [0.0; 32];
+    let mut zb: [f64; 32] = [0.0; 32];
+    let mut z: [f64; 32] = [0.0; 32];
+    let mut step: [f64; 32] = [0.0; 32];
+
+    let mut nn: usize = 0;
+    let mut imax: usize = 0;
+    let mut maxdist: f64 = 1e99;
+
+    let mut k: usize = n - 1;
+    dist[k] = 0.0;
+    zb[k] = zs[k];
+    z[k] = round_half_up64(zb[k]);
+    let mut y = sub64(zb[k], z[k]);
+    step[k] = sgn64(y);
+
+    let mut c: usize = 0;
+    let mut done: bool = false;
+    while c < LOOPMAX && !done {
+        let newdist = add64(dist[k], div64(mul64(y, y), d[k]));
+        if newdist < maxdist {
+            if k != 0 {
+                k -= 1;
+                dist[k] = newdist;
+                let dz = sub64(z[k + 1], zb[k + 1]);
+                let dz_v = f64x4::splat(dz);
+                let cur_row = k * n;
+                let prev_row = (k + 1) * n;
+                let mut i1: usize = 0;
+                while i1 + 4 <= k + 1 {
+                    let sp = load4(&st, prev_row + i1);
+                    let lp = load4(&lt, prev_row + i1);
+                    store4(&mut st, cur_row + i1, mac_f64x4(sp, dz_v, lp));
+                    i1 += 4;
+                }
+                let mut i1t: usize = i1;
+                while i1t <= k {
+                    st[cur_row + i1t] = add64(st[prev_row + i1t], mul64(dz, lt[prev_row + i1t]));
+                    i1t += 1;
+                }
+                zb[k] = add64(zs[k], st[cur_row + k]);
+                z[k] = round_half_up64(zb[k]);
+                y = sub64(zb[k], z[k]);
+                step[k] = sgn64(y);
+            } else {
+                if nn < m {
+                    if nn == 0 || newdist > s[imax] {
+                        imax = nn;
+                    }
+                    let zn_off = nn * n;
+                    let mut i2: usize = 0;
+                    while i2 + 4 <= n {
+                        store4(zn, zn_off + i2, load4(&z, i2));
+                        i2 += 4;
+                    }
+                    let mut i2t: usize = i2;
+                    while i2t < n {
+                        zn[zn_off + i2t] = z[i2t];
+                        i2t += 1;
+                    }
+                    s[nn] = newdist;
+                    nn += 1;
+                } else {
+                    if newdist < s[imax] {
+                        let zn_off = imax * n;
+                        let mut i3: usize = 0;
+                        while i3 + 4 <= n {
+                            store4(zn, zn_off + i3, load4(&z, i3));
+                            i3 += 4;
+                        }
+                        let mut i3t: usize = i3;
+                        while i3t < n {
+                            zn[zn_off + i3t] = z[i3t];
+                            i3t += 1;
+                        }
+                        s[imax] = newdist;
+                        imax = 0;
+                        let mut i4: usize = 0;
+                        while i4 < m {
+                            if s[imax] < s[i4] {
+                                imax = i4;
+                            }
+                            i4 += 1;
+                        }
+                    }
+                    maxdist = s[imax];
+                }
+                z[0] = add64(z[0], step[0]);
+                y = sub64(zb[0], z[0]);
+                step[0] = sub64(neg64(step[0]), sgn64(step[0]));
+            }
+        } else if k == n - 1 {
+            done = true;
+        } else {
+            k += 1;
+            z[k] = add64(z[k], step[k]);
+            y = sub64(zb[k], z[k]);
+            step[k] = sub64(neg64(step[k]), sgn64(step[k]));
+        }
+        if !done {
+            c += 1;
+        }
+    }
+
+    let mut si: usize = 0;
+    while si + 1 < m {
+        let mut sj: usize = si + 1;
+        while sj < m {
+            if !(s[si] < s[sj]) {
+                let ts = s[si];
+                s[si] = s[sj];
+                s[sj] = ts;
+                let mut sk: usize = 0;
+                while sk < n {
+                    let idx1 = sk + si * n;
+                    let idx2 = sk + sj * n;
+                    let tz = zn[idx1];
+                    zn[idx1] = zn[idx2];
+                    zn[idx2] = tz;
+                    sk += 1;
+                }
+            }
+            sj += 1;
+        }
+        si += 1;
+    }
+
+    if c >= LOOPMAX { -1 } else { 0 }
+}
+
+/// Optimized LAMBDA Z-reduction.
+pub fn lambda_reduction_opt(n: usize, q: &[f64], z: &mut [f64]) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length q.now)
+        × (n * n ≤ length z.old)
+    }
+    ensures { length z.new ≡ length z.old }
+{
+    let mut l: [f64; 1024] = [0.0; 1024];
+    let mut d: [f64; 32] = [0.0; 32];
+    let nn = n * n;
+    let zero_v = f64x4::splat(0.0);
+    let mut zi: usize = 0;
+    while zi + 4 <= nn {
+        store4(z, zi, zero_v);
+        zi += 4;
+    }
+    let mut zit: usize = zi;
+    while zit < nn {
+        z[zit] = 0.0;
+        zit += 1;
+    }
+    let mut di: usize = 0;
+    while di < n {
+        z[di + di * n] = 1.0;
+        di += 1;
+    }
+    let info = ld_factor_opt(n, q, &mut l, &mut d);
+    if info != 0 {
+        return info;
+    }
+    reduction_opt(n, &mut l, &mut d, z);
+    0
+}
+
+/// Optimized full LAMBDA / MLAMBDA solver (`lambda_12` and `lambda_24`).
+#[inline(never)]
+pub fn lambda_opt(
+    n: usize,
+    m: usize,
+    a: &[f64],
+    q: &[f64],
+    f: &mut [f64],
+    s: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 8)
+        × (n ≤ length a.now)
+        × (n * n ≤ length q.now)
+        × (n * m ≤ length f.old)
+        × (m ≤ length s.old)
+    }
+    ensures {
+        (length f.new ≡ length f.old)
+        × (length s.new ≡ length s.old)
+    }
+{
+    let mut l: [f64; 1024] = [0.0; 1024];
+    let mut d: [f64; 32] = [0.0; 32];
+    let mut z_mat: [f64; 1024] = [0.0; 1024];
+    let mut z_vec: [f64; 32] = [0.0; 32];
+    let mut e: [f64; 256] = [0.0; 256];
+
+    let mut di: usize = 0;
+    while di < n {
+        z_mat[di + di * n] = 1.0;
+        di += 1;
+    }
+
+    let mut info = ld_factor_opt(n, q, &mut l, &mut d);
+    if info == 0 {
+        reduction_opt(n, &mut l, &mut d, &mut z_mat);
+        matmul_opt(3, n, 1, n, 1.0, &z_mat, a, 0.0, &mut z_vec);
+        info = search_opt(n, m, &l, &d, &z_vec, &mut e, s);
+        if info == 0 {
+            info = solve_opt(1, &z_mat, &e, n, m, f);
+        }
+    }
+    info
+}
+
+// ============================================================================
+// Fused 4-Wide AVX2 f64x4 WGS84 Geodetic / ECEF / ENU Batch (`coords_256`)
+// ============================================================================
+
+/// Fused 4-wide AVX2 batch `pos2ecef` + `ecef2pos` + `xyz2enu` over `n` points.
+/// Shares `sin`/`cos` between `pos2ecef` and `xyz2enu` and vectorizes all WGS84
+/// ellipsoid algebra and `ecef2pos` iterations 4 points at a time (`0 ULP` exact).
+#[inline(never)]
+pub fn coords_batch_opt(
+    pos_in: &[f64],
+    ecef_out: &mut [f64],
+    pos_rt: &mut [f64],
+    enu_out: &mut [f64],
+    n: usize,
+)
+    requires {
+        (1 ≤ n) × (n ≤ 4096)
+        × (3 * n ≤ length pos_in.now)
+        × (3 * n ≤ length ecef_out.old)
+        × (3 * n ≤ length pos_rt.old)
+        × (9 * n ≤ length enu_out.old)
+    }
+    ensures {
+        (length ecef_out.new ≡ length ecef_out.old)
+        × (length pos_rt.new ≡ length pos_rt.old)
+        × (length enu_out.new ≡ length enu_out.old)
+    }
+{
+    let e2_s = mul64(FE_WGS84, sub64(2.0, FE_WGS84));
+    let one_m_e2_s = sub64(1.0, e2_s);
+    let e2_v = f64x4::splat(e2_s);
+    let one_m_e2_v = f64x4::splat(one_m_e2_s);
+    let re_v = f64x4::splat(RE_WGS84);
+    let one_v = f64x4::splat(1.0);
+    let tol_v = f64x4::splat(1e-4);
+
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let p0 = 3 * i;
+        let lat0 = pos_in[p0];
+        let lon0 = pos_in[p0 + 1];
+        let h0 = pos_in[p0 + 2];
+        let lat1 = pos_in[p0 + 3];
+        let lon1 = pos_in[p0 + 4];
+        let h1 = pos_in[p0 + 5];
+        let lat2 = pos_in[p0 + 6];
+        let lon2 = pos_in[p0 + 7];
+        let h2 = pos_in[p0 + 8];
+        let lat3 = pos_in[p0 + 9];
+        let lon3 = pos_in[p0 + 10];
+        let h3 = pos_in[p0 + 11];
+
+        let sinp = f64x4::from_array([lat0.sin(), lat1.sin(), lat2.sin(), lat3.sin()]);
+        let cosp = f64x4::from_array([lat0.cos(), lat1.cos(), lat2.cos(), lat3.cos()]);
+        let sinl = f64x4::from_array([lon0.sin(), lon1.sin(), lon2.sin(), lon3.sin()]);
+        let cosl = f64x4::from_array([lon0.cos(), lon1.cos(), lon2.cos(), lon3.cos()]);
+        let hv = f64x4::from_array([h0, h1, h2, h3]);
+
+        // 4-wide pos2ecef (exact operation order)
+        let e2_sp = e2_v * sinp;
+        let den = (one_v - e2_sp * sinp).sqrt();
+        let v = re_v / den;
+        let vh = v + hv;
+        let vh_cp = vh * cosp;
+        let rx = vh_cp * cosl;
+        let ry = vh_cp * sinl;
+        let rz = (v * one_m_e2_v + hv) * sinp;
+
+        let rxa = rx.to_array();
+        let rya = ry.to_array();
+        let rza = rz.to_array();
+        store3(ecef_out, p0, rxa[0], rya[0], rza[0]);
+        store3(ecef_out, p0 + 3, rxa[1], rya[1], rza[1]);
+        store3(ecef_out, p0 + 6, rxa[2], rya[2], rza[2]);
+        store3(ecef_out, p0 + 9, rxa[3], rya[3], rza[3]);
+
+        // 4-wide xyz2enu reusing sinp/cosp/sinl/cosl
+        let nsinp = -sinp;
+        let nsinl = -sinl;
+        let e1 = (nsinp * cosl).to_array();
+        let e4 = (nsinp * sinl).to_array();
+        let e2m = (cosp * cosl).to_array();
+        let e5 = (cosp * sinl).to_array();
+        let e0 = nsinl.to_array();
+        let e3 = cosl.to_array();
+        let e7 = cosp.to_array();
+        let e8 = sinp.to_array();
+
+        let eo0 = 9 * i;
+        store9(enu_out, eo0, e0[0], e1[0], e2m[0], e3[0], e4[0], e5[0], 0.0, e7[0], e8[0]);
+        store9(enu_out, eo0 + 9, e0[1], e1[1], e2m[1], e3[1], e4[1], e5[1], 0.0, e7[1], e8[1]);
+        store9(enu_out, eo0 + 18, e0[2], e1[2], e2m[2], e3[2], e4[2], e5[2], 0.0, e7[2], e8[2]);
+        store9(enu_out, eo0 + 27, e0[3], e1[3], e2m[3], e3[3], e4[3], e5[3], 0.0, e7[3], e8[3]);
+
+        // 4-wide ecef2pos iterative WGS84 solver with lane-masked freezing (exact 0 ULP)
+        let r2 = ry * ry + rx * rx;
+        let mut zv = rz;
+        let mut zkv = f64x4::splat(0.0);
+        let mut vv = re_v;
+        let mut iter: usize = 0;
+        let mut any_active: bool = true;
+        while any_active && iter < ECEF2POS_MAX_ITERS {
+            let diff = (zv - zkv).abs();
+            let mask = diff.simd_ge(tol_v);
+            if !mask.any() {
+                any_active = false;
+            } else {
+                let (v_new, z_new) = wgs84_iter_f64x4(r2, rz, zv, e2_v, re_v, one_v);
+                zkv = mask.select(zv, zkv);
+                vv = mask.select(v_new, vv);
+                zv = mask.select(z_new, zv);
+                iter += 1;
+            }
+        }
+
+        let r2_sqrt = r2.sqrt();
+        let z_over_r = (zv / r2_sqrt).to_array();
+        let h_out = ((r2 + zv * zv).sqrt() - vv).to_array();
+        let r2a = r2.to_array();
+
+        let mut lane: usize = 0;
+        while lane < 4 {
+            let po = p0 + 3 * lane;
+            let lat_r = if r2a[lane] > 1e-12 {
+                z_over_r[lane].atan_nearest()
+            } else if rza[lane] > 0.0 {
+                div64(PI_MRTK, 2.0)
+            } else {
+                div64(neg64(PI_MRTK), 2.0)
+            };
+            let lon_r = if r2a[lane] > 1e-12 {
+                rya[lane].atan2_nearest(rxa[lane])
+            } else {
+                0.0
+            };
+            store3(pos_rt, po, lat_r, lon_r, h_out[lane]);
+            lane += 1;
+        }
+
+        i += 4;
+    }
+
+    let mut it: usize = i;
+    while it < n {
+        let p_off = 3 * it;
+        let e_off = 9 * it;
+        let pin = [pos_in[p_off], pos_in[p_off + 1], pos_in[p_off + 2]];
+        let mut r = [0.0; 3];
+        let mut pr = [0.0; 3];
+        let mut e = [0.0; 9];
+        mrtklib_base::pos2ecef_base(&pin, &mut r);
+        mrtklib_base::ecef2pos_base(&r, &mut pr);
+        mrtklib_base::xyz2enu_base(&pin, &mut e);
+        store3(ecef_out, p_off, r[0], r[1], r[2]);
+        store3(pos_rt, p_off, pr[0], pr[1], pr[2]);
+        store9(enu_out, e_off, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8]);
+        it += 1;
+    }
+}
+
+/// Fused 4-wide AVX2 `f64x4` WGS84 ellipsoid algebra + iterative `ecef2pos` core over SoA trig.
+#[inline(never)]
+pub fn coords_wgs84_batch_opt(
+    h_in: &[f64],
+    sinp_in: &[f64],
+    cosp_in: &[f64],
+    sinl_in: &[f64],
+    cosl_in: &[f64],
+    ecef_out: &mut [f64],
+    z_over_r_out: &mut [f64],
+    r2_out: &mut [f64],
+    h_out: &mut [f64],
+    enu_out: &mut [f64],
+    n: usize,
+)
+    requires {
+        (1 ≤ n) × (n ≤ 4096)
+        × (n ≤ length h_in.now)
+        × (n ≤ length sinp_in.now)
+        × (n ≤ length cosp_in.now)
+        × (n ≤ length sinl_in.now)
+        × (n ≤ length cosl_in.now)
+        × (3 * n ≤ length ecef_out.old)
+        × (n ≤ length z_over_r_out.old)
+        × (n ≤ length r2_out.old)
+        × (n ≤ length h_out.old)
+        × (9 * n ≤ length enu_out.old)
+    }
+    ensures {
+        (length ecef_out.new ≡ length ecef_out.old)
+        × (length z_over_r_out.new ≡ length z_over_r_out.old)
+        × (length r2_out.new ≡ length r2_out.old)
+        × (length h_out.new ≡ length h_out.old)
+        × (length enu_out.new ≡ length enu_out.old)
+    }
+{
+    let e2_s = mul64(FE_WGS84, sub64(2.0, FE_WGS84));
+    let one_m_e2_s = sub64(1.0, e2_s);
+    let e2_v = f64x4::splat(e2_s);
+    let one_m_e2_v = f64x4::splat(one_m_e2_s);
+    let re_v = f64x4::splat(RE_WGS84);
+    let one_v = f64x4::splat(1.0);
+    let tol_v = f64x4::splat(1e-4);
+
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let sinp = load4(sinp_in, i);
+        let cosp = load4(cosp_in, i);
+        let sinl = load4(sinl_in, i);
+        let cosl = load4(cosl_in, i);
+        let hv = load4(h_in, i);
+
+        // 4-wide pos2ecef
+        let e2_sp = e2_v * sinp;
+        let den = (one_v - e2_sp * sinp).sqrt();
+        let v = re_v / den;
+        let vh = v + hv;
+        let vh_cp = vh * cosp;
+        let rx = vh_cp * cosl;
+        let ry = vh_cp * sinl;
+        let rz = (v * one_m_e2_v + hv) * sinp;
+
+        let p0 = 3 * i;
+        let rxa = rx.to_array();
+        let rya = ry.to_array();
+        let rza = rz.to_array();
+        store3(ecef_out, p0, rxa[0], rya[0], rza[0]);
+        store3(ecef_out, p0 + 3, rxa[1], rya[1], rza[1]);
+        store3(ecef_out, p0 + 6, rxa[2], rya[2], rza[2]);
+        store3(ecef_out, p0 + 9, rxa[3], rya[3], rza[3]);
+
+        // 4-wide xyz2enu
+        let nsinp = -sinp;
+        let nsinl = -sinl;
+        let e1 = (nsinp * cosl).to_array();
+        let e4 = (nsinp * sinl).to_array();
+        let e2m = (cosp * cosl).to_array();
+        let e5 = (cosp * sinl).to_array();
+        let e0 = nsinl.to_array();
+        let e3 = cosl.to_array();
+        let e7 = cosp.to_array();
+        let e8 = sinp.to_array();
+
+        let eo0 = 9 * i;
+        store9(enu_out, eo0, e0[0], e1[0], e2m[0], e3[0], e4[0], e5[0], 0.0, e7[0], e8[0]);
+        store9(enu_out, eo0 + 9, e0[1], e1[1], e2m[1], e3[1], e4[1], e5[1], 0.0, e7[1], e8[1]);
+        store9(enu_out, eo0 + 18, e0[2], e1[2], e2m[2], e3[2], e4[2], e5[2], 0.0, e7[2], e8[2]);
+        store9(enu_out, eo0 + 27, e0[3], e1[3], e2m[3], e3[3], e4[3], e5[3], 0.0, e7[3], e8[3]);
+
+        // 4-wide ecef2pos iterative WGS84 solver with lane-masked freezing
+        let r2 = ry * ry + rx * rx;
+        let mut zv = rz;
+        let mut zkv = f64x4::splat(0.0);
+        let mut vv = re_v;
+        let mut iter: usize = 0;
+        let mut any_active: bool = true;
+        while any_active && iter < ECEF2POS_MAX_ITERS {
+            let diff = (zv - zkv).abs();
+            let mask = diff.simd_ge(tol_v);
+            if !mask.any() {
+                any_active = false;
+            } else {
+                let (v_new, z_new) = wgs84_iter_f64x4(r2, rz, zv, e2_v, re_v, one_v);
+                zkv = mask.select(zv, zkv);
+                vv = mask.select(v_new, vv);
+                zv = mask.select(z_new, zv);
+                iter += 1;
+            }
+        }
+
+        store4(r2_out, i, r2);
+        store4(z_over_r_out, i, zv / r2.sqrt());
+        store4(h_out, i, (r2 + zv * zv).sqrt() - vv);
+        i += 4;
+    }
+
+    let mut it: usize = i;
+    while it < n {
+        let sp = sinp_in[it];
+        let cp = cosp_in[it];
+        let sl = sinl_in[it];
+        let cl = cosl_in[it];
+        let h = h_in[it];
+        let v = div64(RE_WGS84, sqrt64(sub64(1.0, mul64(mul64(e2_s, sp), sp))));
+        let vh = add64(v, h);
+        let rx = mul64(mul64(vh, cp), cl);
+        let ry = mul64(mul64(vh, cp), sl);
+        let rz = mul64(add64(mul64(v, one_m_e2_s), h), sp);
+        store3(ecef_out, 3 * it, rx, ry, rz);
+        store9(
+            enu_out,
+            9 * it,
+            neg64(sl),
+            mul64(neg64(sp), cl),
+            mul64(cp, cl),
+            cl,
+            mul64(neg64(sp), sl),
+            mul64(cp, sl),
+            0.0,
+            cp,
+            sp,
+        );
+        let r2 = add64(mul64(ry, ry), mul64(rx, rx));
+        let mut z = rz;
+        let mut zk: f64 = 0.0;
+        let mut ve: f64 = RE_WGS84;
+        let mut it_c: usize = 0;
+        while sub64(z, zk).abs() >= 1e-4 && it_c < ECEF2POS_MAX_ITERS {
+            zk = z;
+            let sinp_e = div64(z, sqrt64(add64(r2, mul64(z, z))));
+            ve = div64(RE_WGS84, sqrt64(sub64(1.0, mul64(mul64(e2_s, sinp_e), sinp_e))));
+            z = add64(rz, mul64(mul64(ve, e2_s), sinp_e));
+            it_c += 1;
+        }
+        r2_out[it] = r2;
+        z_over_r_out[it] = div64(z, sqrt64(r2));
+        h_out[it] = sub64(sqrt64(add64(r2, mul64(z, z))), ve);
+        it += 1;
+    }
+}
+
+#[test]
+fn test_mrtklib_opt_kernels()
+    panics_only_if { ⊤ }
+{
+    // 4x4 matinv check vs identity
+    let mut a = [
+        4.0, 1.0, 0.5, 0.2,
+        1.0, 5.0, 0.3, 0.1,
+        0.5, 0.3, 6.0, 0.4,
+        0.2, 0.1, 0.4, 7.0,
+    ];
+    let a0 = a;
+    assert_eq!(matinv_opt(&mut a, 4), 0);
+    let mut prod = [0.0; 16];
+    matmul_nn_opt(4, 4, 4, 1.0, &a0, &a, 0.0, &mut prod);
+    assert!(sub64(prod[0], 1.0).abs() < 1e-12);
+    assert!(sub64(prod[5], 1.0).abs() < 1e-12);
+    assert!(sub64(prod[10], 1.0).abs() < 1e-12);
+    assert!(sub64(prod[15], 1.0).abs() < 1e-12);
+    assert!(prod[1].abs() < 1e-12);
+
+    // 4-point coords_batch_opt check
+    let pos = [
+        0.5, 1.0, 100.0,
+        -0.4, 2.1, 250.0,
+        0.9, -1.5, -50.0,
+        -1.1, -0.3, 1200.0,
+    ];
+    let mut ecef = [0.0; 12];
+    let mut pr = [0.0; 12];
+    let mut enu = [0.0; 36];
+    coords_batch_opt(&pos, &mut ecef, &mut pr, &mut enu, 4);
+    assert!(sub64(pr[0], pos[0]).abs() < 1e-10);
+    assert!(sub64(pr[9], pos[9]).abs() < 1e-10);
+}

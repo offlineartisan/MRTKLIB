@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
+echo "=== 1. Zero forbidden proof tokens (prototypes/mrtklib/) ==="
+if grep -rnE '(^|[^[:alnum:]_])(axiom|postulate|sorry|admit|unproved)([^[:alnum:]_]|$)|proved[[:space:]]*=[[:space:]]*False' prototypes/mrtklib/; then
+  echo "FAIL: forbidden proof token found" >&2
+  exit 1
+fi
+echo "OK: 0 forbidden tokens"
+
+echo "=== 2. Zero dup_scan hits for mrtklib against dsp_core ==="
+if python3 docs/dsp/tools/dup_scan.py --min 2 | grep -q 'mrtklib'; then
+  echo "FAIL: dup_scan hit found for mrtklib" >&2
+  python3 docs/dsp/tools/dup_scan.py --min 2 | grep 'mrtklib' >&2
+  exit 1
+fi
+echo "OK: 0 dup_scan hits"
+
+echo "=== 3. Bazel proofs & tests (--nocache_test_results) ==="
+(cd prototypes && bazel test //mrtklib/... //dsp_core/... --nocache_test_results && bazel build //mrtklib:mrtklib_bridge //mrtklib:libmrtklib_rattle.so)
+
+echo "=== 4. Objdump audit (0 ud2 + real AVX2 %ymm in opt kernels) ==="
+python3 - <<'PY'
+import re, subprocess, sys
+txt = subprocess.check_output(["objdump", "-d", "prototypes/bazel-bin/mrtklib/libmrtklib_rattle.so"], text=True)
+checked = 0
+for fn in re.split(r"\n(?=[0-9a-f]+ <[^>]+>:)", txt):
+    m = re.match(r"[0-9a-f]+ <([^>]+)>:", fn)
+    if not m:
+        continue
+    name = m.group(1)
+    if ("mrtklib_opt::" in name or ("mrtklib_bridge::mrtklib_rattle_" in name and "_opt" in name)) and "adapter" not in name:
+        ud2 = len(re.findall(r"\bud2\b", fn))
+        ymm = len(re.findall(r"%ymm\d+", fn))
+        if ud2 != 0:
+            print(f"FAIL: {name} has {ud2} ud2 instructions", file=sys.stderr)
+            sys.exit(1)
+        if ymm > 0:
+            checked += 1
+if checked < 10:
+    print(f"FAIL: expected >=10 opt symbols with %ymm SIMD, found {checked}", file=sys.stderr)
+    sys.exit(1)
+print(f"OK: 0 ud2 across all opt kernels, {checked} opt symbols with real AVX2 %ymm")
+PY
+
+echo "=== 5. Pure-Rust backport 0-unsafe check ==="
+if grep -n 'unsafe' dsp_flow/mrtklib/gedk_app/src/dsp.rs; then
+  echo "FAIL: unsafe found in src/dsp.rs" >&2
+  exit 1
+fi
+echo "OK: 0 unsafe in src/dsp.rs"
+
+echo "=== 6. Default zero-Rattle offline pure-Rust tests ==="
+(cd dsp_flow/mrtklib/gedk_app && cargo test --offline --release)
+
+echo "=== 7. Rattle-enabled parity across all MRTKLIB_RATTLE modes ==="
+for mode in rust base opt all; do
+  echo "--- MRTKLIB_RATTLE=$mode ---"
+  (cd dsp_flow/mrtklib/gedk_app && MRTKLIB_RATTLE="$mode" cargo test --offline --release --features rattle)
+done
+
+echo "=== 8. Snapshot & benchmark artifacts intact check ==="
+test -f dsp_flow/mrtklib/gedk_app/orig_snapshot/dsp.rs
+test -f dsp_flow/mrtklib/bench/timings.csv
+test -f dsp_flow/mrtklib/bench/run.json
+
+echo "=== ALL MRTKLIB CHECKS PASSED ==="

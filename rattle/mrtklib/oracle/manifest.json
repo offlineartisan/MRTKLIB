@@ -1,0 +1,17 @@
+{
+  "slug": "mrtklib",
+  "repo": "https://github.com/h-shiono/MRTKLIB",
+  "upstream_commit": "62f07aa00a3023f91c3a0268ce3be593752fab34",
+  "license": "BSD-2-Clause",
+  "compiler": "gcc (GCC) 16.2.1 20260810",
+  "flags": "-std=c11 -O2 -fno-fast-math -ffp-contract=off -ffunction-sections -Wl,--gc-sections -lm",
+  "driver": "oracle/gen_oracle.c",
+  "contract": "Regime B (0 ULP bit-exact IEEE-754 binary64 parity vs portable C mrtk_mat.c, mrtk_lambda.c, mrtk_coords.c without LAPACK)",
+  "fixtures": [
+    "lambda_12 (n=12, m=2): lambda_reduction Z + lambda F, s",
+    "lambda_24 (n=24, m=2): lambda_reduction Z + lambda F, s",
+    "kf_32x16 (n=32, m=16, 4 inactive states): Joseph-form filter xp, Pp",
+    "lsq_16x48 (n=16, m=48): weighted least squares x, Q",
+    "coords_256 (N=256): WGS84 pos2ecef, ecef2pos round-trip, xyz2enu"
+  ]
+}

@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod MrtkTheorems
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.mrtklib_base.crate.needs use filter_base-in_bounds-p-3-goal
+from native.List use elements
+
+pub ruleset default_tactic = (with_elements, auto, at_set_same, at_set_other)
+
+pub filter_base-in_bounds-p-3 {𝓁} : filter_base-in_bounds-p-3-goal {𝓁}
+filter_base-in_bounds-p-3 known =
+    let h1 = known.loop-si.invariant.5 known.loop-ui.ui known.loop-ui-test.is in
+    let h2 = known.loop-si.invariant.5 known.loop-uj.uj known.loop-uj-test.is in
+    grind (h1, h2, with_elements)

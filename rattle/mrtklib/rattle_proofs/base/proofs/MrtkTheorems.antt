@@ -1,0 +1,94 @@
+-- Mechanized constructive algebraic theorems over ℚ for MRTKLIB GNSS estimation kernels.
+
+from Rattle.mrtklib_base.specs use
+    det2_q, ecef_x_q, ecef_y_q, enu_e0_q, enu_e1_q, enu_n0_q, enu_n1_q, enu_u0_q, enu_u1_q,
+    ldlt2_q00, ldlt2_q01, ldlt2_q10, mat2_mul00_q, mat2_mul01_q, mat2_mul10_q, mat2_mul11_q,
+    quad2_sym_01_q, quad2_sym_10_q, wgs84_e2_q
+from RattleFloats.Solve.Rat use alike, atom, ring
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+from std.Path use ◌≡◌
+
+-- 1. LAMBDA Gauss integer transformation G(mu) = [[1, -mu], [0, 1]] is unimodular (det = +1).
+pub lambda_gauss_det_one_q : (mu : ℚ)
+    → det2_q 𝟙 (𝟘 -ℚ mu) 𝟘 𝟙 ≡ 𝟙
+lambda_gauss_det_one_q mu = ring (reify atom) unfold alike in tt
+
+-- 2. LAMBDA Gauss integer transformation has exact inverse G(-mu): G(mu) * G(-mu) = I_2.
+pub lambda_gauss_inverse_00_q : (mu : ℚ)
+    → mat2_mul00_q 𝟙 (𝟘 -ℚ mu) 𝟙 𝟘 ≡ 𝟙
+lambda_gauss_inverse_00_q mu = ring (reify atom) unfold alike in tt
+
+pub lambda_gauss_inverse_01_q : (mu : ℚ)
+    → mat2_mul01_q 𝟙 (𝟘 -ℚ mu) mu 𝟙 ≡ 𝟘
+lambda_gauss_inverse_01_q mu = ring (reify atom) unfold alike in tt
+
+pub lambda_gauss_inverse_10_q : (mu : ℚ)
+    → mat2_mul10_q 𝟘 𝟙 𝟙 𝟘 ≡ 𝟘
+lambda_gauss_inverse_10_q mu = ring (reify atom) unfold alike in tt
+
+pub lambda_gauss_inverse_11_q : (mu : ℚ)
+    → mat2_mul11_q 𝟘 𝟙 mu 𝟙 ≡ 𝟙
+lambda_gauss_inverse_11_q mu = ring (reify atom) unfold alike in tt
+
+-- 3. LAMBDA adjacent permutation swap P = [[0, 1], [1, 0]] has det = -1 and is involutory (P^2 = I_2).
+pub lambda_perm_det_neg_one_q : det2_q 𝟘 𝟙 𝟙 𝟘 ≡ 𝟘 -ℚ 𝟙
+lambda_perm_det_neg_one_q = ring (reify atom) unfold alike in tt
+
+pub lambda_perm_involution_00_q : mat2_mul00_q 𝟘 𝟙 𝟘 𝟙 ≡ 𝟙
+lambda_perm_involution_00_q = ring (reify atom) unfold alike in tt
+
+pub lambda_perm_involution_01_q : mat2_mul01_q 𝟘 𝟙 𝟙 𝟘 ≡ 𝟘
+lambda_perm_involution_01_q = ring (reify atom) unfold alike in tt
+
+-- 4. LAMBDA perm step preserves the 2x2 LDL^T quadratic form (denominator-cleared by del = d0 + l^2 * d1):
+--    d0 * d1 + (d1 * l)^2 = d1 * (d0 + l^2 * d1)  =>  d0' + l'^2 * d1' = d1 = Q_11.
+pub lambda_perm_quadratic_preserved_q : (d0 d1 l : ℚ)
+    → d0 *ℚ d1 +ℚ (d1 *ℚ l) *ℚ (d1 *ℚ l) ≡ d1 *ℚ ldlt2_q00 d0 d1 l
+lambda_perm_quadratic_preserved_q d0 d1 l = ring (reify atom) unfold alike in tt
+
+-- 5. LDL^T factorization symmetry invariant: (L^T D L)_{01} = (L^T D L)_{10}.
+pub ldlt_2x2_symmetry_q : (d1 l : ℚ)
+    → ldlt2_q01 d1 l ≡ ldlt2_q10 d1 l
+ldlt_2x2_symmetry_q d1 l = ring (reify atom) unfold alike in tt
+
+-- 6. Joseph-form Kalman covariance update A*P*A^T + K*R*K^T preserves symmetry.
+pub joseph_cov_symmetry_q :
+    (a00 a01 a10 a11 p00 p01 p11 k00 k01 k10 k11 r00 r01 r11 : ℚ)
+    → quad2_sym_01_q a00 a01 a10 a11 p00 p01 p11 +ℚ quad2_sym_01_q k00 k01 k10 k11 r00 r01 r11
+      ≡ quad2_sym_10_q a00 a01 a10 a11 p00 p01 p11 +ℚ quad2_sym_10_q k00 k01 k10 k11 r00 r01 r11
+joseph_cov_symmetry_q a00 a01 a10 a11 p00 p01 p11 k00 k01 k10 k11 r00 r01 r11 =
+    ring (reify atom) unfold alike in tt
+
+-- 7. WGS84 xyz2enu rotation matrix orthogonality (East.North = 0, East.Up = 0, North.Up = 0)
+--    and proper right-handed determinant det(E) = (sl^2 + cl^2) * (sp^2 + cp^2).
+pub xyz2enu_east_north_ortho_q : (sp sl cl : ℚ)
+    → enu_e0_q sl *ℚ enu_n0_q sp cl +ℚ enu_e1_q cl *ℚ enu_n1_q sp sl ≡ 𝟘
+xyz2enu_east_north_ortho_q sp sl cl = ring (reify atom) unfold alike in tt
+
+pub xyz2enu_east_up_ortho_q : (cp sl cl : ℚ)
+    → enu_e0_q sl *ℚ enu_u0_q cp cl +ℚ enu_e1_q cl *ℚ enu_u1_q cp sl ≡ 𝟘
+xyz2enu_east_up_ortho_q cp sl cl = ring (reify atom) unfold alike in tt
+
+pub xyz2enu_north_up_ortho_q : (sp cp sl cl : ℚ)
+    → enu_n0_q sp cl *ℚ enu_u0_q cp cl
+      +ℚ enu_n1_q sp sl *ℚ enu_u1_q cp sl
+      +ℚ cp *ℚ sp
+      ≡ (𝟙 -ℚ (cl *ℚ cl +ℚ sl *ℚ sl)) *ℚ (cp *ℚ sp)
+xyz2enu_north_up_ortho_q sp cp sl cl = ring (reify atom) unfold alike in tt
+
+pub xyz2enu_det_proper_rotation_q : (sp cp sl cl : ℚ)
+    → enu_e0_q sl *ℚ (enu_n1_q sp sl *ℚ sp -ℚ cp *ℚ enu_u1_q cp sl)
+      -ℚ enu_e1_q cl *ℚ (enu_n0_q sp cl *ℚ sp -ℚ cp *ℚ enu_u0_q cp cl)
+      ≡ (sl *ℚ sl +ℚ cl *ℚ cl) *ℚ (sp *ℚ sp +ℚ cp *ℚ cp)
+xyz2enu_det_proper_rotation_q sp cp sl cl = ring (reify atom) unfold alike in tt
+
+-- 8. WGS84 eccentricity identity e^2 = f*(2 - f) = 1 - (1 - f)^2 and equatorial radius identity
+--    r_x^2 + r_y^2 = ((v + h) * cos(phi))^2 * (cos(lam)^2 + sin(lam)^2).
+pub wgs84_eccentricity_identity_q : (f : ℚ)
+    → wgs84_e2_q f ≡ 𝟙 -ℚ (𝟙 -ℚ f) *ℚ (𝟙 -ℚ f)
+wgs84_eccentricity_identity_q f = ring (reify atom) unfold alike in tt
+
+pub wgs84_equatorial_radius_q : (v h cp sl cl : ℚ)
+    → ecef_x_q v h cp cl *ℚ ecef_x_q v h cp cl +ℚ ecef_y_q v h cp sl *ℚ ecef_y_q v h cp sl
+      ≡ ((v +ℚ h) *ℚ cp) *ℚ ((v +ℚ h) *ℚ cp) *ℚ (cl *ℚ cl +ℚ sl *ℚ sl)
+wgs84_equatorial_radius_q v h cp sl cl = ring (reify atom) unfold alike in tt

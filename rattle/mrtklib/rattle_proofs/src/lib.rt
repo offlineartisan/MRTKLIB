@@ -1,0 +1,419 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge for verified `mrtklib` baseline (`mrtklib_base`) and
+//! AVX2 `f64x4` optimized (`mrtklib_opt`) GNSS estimation & coordinate kernels.
+
+// ============================================================================
+// Baseline (`mrtklib_base`) exports
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_matmul_base(
+    tr_code: u32,
+    n: usize,
+    k: usize,
+    m: usize,
+    alpha: f64,
+    a: &[f64],
+    b: &[f64],
+    beta: f64,
+    c: &mut [f64],
+)
+    requires {
+        (1 ≤ n) × (n ≤ 64)
+        × (1 ≤ k) × (k ≤ 64)
+        × (1 ≤ m) × (m ≤ 64)
+        × (n * m ≤ length a.now)
+        × (k * m ≤ length b.now)
+        × (n * k ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    mrtklib_base::matmul_base(tr_code, n, k, m, alpha, a, b, beta, c);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_matinv_base(a: &mut [f64], n: usize) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length a.old)
+    }
+    ensures { length a.new ≡ length a.old }
+{
+    mrtklib_base::matinv_base(a, n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_lsq_base(
+    a: &[f64],
+    y: &[f64],
+    n: usize,
+    m: usize,
+    x: &mut [f64],
+    q: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 64)
+        × (n * m ≤ length a.now)
+        × (m ≤ length y.now)
+        × (n ≤ length x.old)
+        × (n * n ≤ length q.old)
+    }
+    ensures {
+        (length x.new ≡ length x.old)
+        × (length q.new ≡ length q.old)
+    }
+{
+    mrtklib_base::lsq_base(a, y, n, m, x, q)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_filter_base(
+    x: &mut [f64],
+    p: &mut [f64],
+    h: &[f64],
+    v: &[f64],
+    r: &[f64],
+    n: usize,
+    m: usize,
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 32)
+        × (n ≤ length x.old)
+        × (n * n ≤ length p.old)
+        × (n * m ≤ length h.now)
+        × (m ≤ length v.now)
+        × (m * m ≤ length r.now)
+    }
+    ensures {
+        (length x.new ≡ length x.old)
+        × (length p.new ≡ length p.old)
+    }
+{
+    mrtklib_base::filter_base(x, p, h, v, r, n, m)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_lambda_reduction_base(
+    n: usize,
+    q: &[f64],
+    z: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length q.now)
+        × (n * n ≤ length z.old)
+    }
+    ensures { length z.new ≡ length z.old }
+{
+    mrtklib_base::lambda_reduction_base(n, q, z)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_lambda_base(
+    n: usize,
+    m: usize,
+    a: &[f64],
+    q: &[f64],
+    f: &mut [f64],
+    s: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 8)
+        × (n ≤ length a.now)
+        × (n * n ≤ length q.now)
+        × (n * m ≤ length f.old)
+        × (m ≤ length s.old)
+    }
+    ensures {
+        (length f.new ≡ length f.old)
+        × (length s.new ≡ length s.old)
+    }
+{
+    mrtklib_base::lambda_base(n, m, a, q, f, s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_coords_batch_base(
+    pos_in: &[f64],
+    ecef_out: &mut [f64],
+    pos_rt: &mut [f64],
+    enu_out: &mut [f64],
+    n: usize,
+)
+    requires {
+        (1 ≤ n) × (n ≤ 4096)
+        × (3 * n ≤ length pos_in.now)
+        × (3 * n ≤ length ecef_out.old)
+        × (3 * n ≤ length pos_rt.old)
+        × (9 * n ≤ length enu_out.old)
+    }
+    ensures {
+        (length ecef_out.new ≡ length ecef_out.old)
+        × (length pos_rt.new ≡ length pos_rt.old)
+        × (length enu_out.new ≡ length enu_out.old)
+    }
+{
+    mrtklib_base::coords_batch_base(pos_in, ecef_out, pos_rt, enu_out, n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_coords_wgs84_batch_base(
+    h_in: &[f64],
+    sinp_in: &[f64],
+    cosp_in: &[f64],
+    sinl_in: &[f64],
+    cosl_in: &[f64],
+    ecef_out: &mut [f64],
+    z_over_r_out: &mut [f64],
+    r2_out: &mut [f64],
+    h_out: &mut [f64],
+    enu_out: &mut [f64],
+    n: usize,
+)
+    requires {
+        (1 ≤ n) × (n ≤ 4096)
+        × (n ≤ length h_in.now)
+        × (n ≤ length sinp_in.now)
+        × (n ≤ length cosp_in.now)
+        × (n ≤ length sinl_in.now)
+        × (n ≤ length cosl_in.now)
+        × (3 * n ≤ length ecef_out.old)
+        × (n ≤ length z_over_r_out.old)
+        × (n ≤ length r2_out.old)
+        × (n ≤ length h_out.old)
+        × (9 * n ≤ length enu_out.old)
+    }
+    ensures {
+        (length ecef_out.new ≡ length ecef_out.old)
+        × (length z_over_r_out.new ≡ length z_over_r_out.old)
+        × (length r2_out.new ≡ length r2_out.old)
+        × (length h_out.new ≡ length h_out.old)
+        × (length enu_out.new ≡ length enu_out.old)
+    }
+{
+    mrtklib_base::coords_wgs84_batch_base(
+        h_in,
+        sinp_in,
+        cosp_in,
+        sinl_in,
+        cosl_in,
+        ecef_out,
+        z_over_r_out,
+        r2_out,
+        h_out,
+        enu_out,
+        n,
+    );
+}
+
+// ============================================================================
+// Optimized AVX2 (`mrtklib_opt`) exports
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_matmul_opt(
+    tr_code: u32,
+    n: usize,
+    k: usize,
+    m: usize,
+    alpha: f64,
+    a: &[f64],
+    b: &[f64],
+    beta: f64,
+    c: &mut [f64],
+)
+    requires {
+        (1 ≤ n) × (n ≤ 64)
+        × (1 ≤ k) × (k ≤ 64)
+        × (1 ≤ m) × (m ≤ 64)
+        × (n * m ≤ length a.now)
+        × (k * m ≤ length b.now)
+        × (n * k ≤ length c.old)
+    }
+    ensures { length c.new ≡ length c.old }
+{
+    mrtklib_opt::matmul_opt(tr_code, n, k, m, alpha, a, b, beta, c);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_matinv_opt(a: &mut [f64], n: usize) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length a.old)
+    }
+    ensures { length a.new ≡ length a.old }
+{
+    mrtklib_opt::matinv_opt(a, n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_lsq_opt(
+    a: &[f64],
+    y: &[f64],
+    n: usize,
+    m: usize,
+    x: &mut [f64],
+    q: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 64)
+        × (n * m ≤ length a.now)
+        × (m ≤ length y.now)
+        × (n ≤ length x.old)
+        × (n * n ≤ length q.old)
+    }
+    ensures {
+        (length x.new ≡ length x.old)
+        × (length q.new ≡ length q.old)
+    }
+{
+    mrtklib_opt::lsq_opt(a, y, n, m, x, q)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_filter_opt(
+    x: &mut [f64],
+    p: &mut [f64],
+    h: &[f64],
+    v: &[f64],
+    r: &[f64],
+    n: usize,
+    m: usize,
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 32)
+        × (n ≤ length x.old)
+        × (n * n ≤ length p.old)
+        × (n * m ≤ length h.now)
+        × (m ≤ length v.now)
+        × (m * m ≤ length r.now)
+    }
+    ensures {
+        (length x.new ≡ length x.old)
+        × (length p.new ≡ length p.old)
+    }
+{
+    mrtklib_opt::filter_opt(x, p, h, v, r, n, m)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_lambda_reduction_opt(
+    n: usize,
+    q: &[f64],
+    z: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (n * n ≤ length q.now)
+        × (n * n ≤ length z.old)
+    }
+    ensures { length z.new ≡ length z.old }
+{
+    mrtklib_opt::lambda_reduction_opt(n, q, z)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_lambda_opt(
+    n: usize,
+    m: usize,
+    a: &[f64],
+    q: &[f64],
+    f: &mut [f64],
+    s: &mut [f64],
+) -> i32
+    requires {
+        (1 ≤ n) × (n ≤ 32)
+        × (1 ≤ m) × (m ≤ 8)
+        × (n ≤ length a.now)
+        × (n * n ≤ length q.now)
+        × (n * m ≤ length f.old)
+        × (m ≤ length s.old)
+    }
+    ensures {
+        (length f.new ≡ length f.old)
+        × (length s.new ≡ length s.old)
+    }
+{
+    mrtklib_opt::lambda_opt(n, m, a, q, f, s)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_coords_batch_opt(
+    pos_in: &[f64],
+    ecef_out: &mut [f64],
+    pos_rt: &mut [f64],
+    enu_out: &mut [f64],
+    n: usize,
+)
+    requires {
+        (1 ≤ n) × (n ≤ 4096)
+        × (3 * n ≤ length pos_in.now)
+        × (3 * n ≤ length ecef_out.old)
+        × (3 * n ≤ length pos_rt.old)
+        × (9 * n ≤ length enu_out.old)
+    }
+    ensures {
+        (length ecef_out.new ≡ length ecef_out.old)
+        × (length pos_rt.new ≡ length pos_rt.old)
+        × (length enu_out.new ≡ length enu_out.old)
+    }
+{
+    mrtklib_opt::coords_batch_opt(pos_in, ecef_out, pos_rt, enu_out, n);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mrtklib_rattle_coords_wgs84_batch_opt(
+    h_in: &[f64],
+    sinp_in: &[f64],
+    cosp_in: &[f64],
+    sinl_in: &[f64],
+    cosl_in: &[f64],
+    ecef_out: &mut [f64],
+    z_over_r_out: &mut [f64],
+    r2_out: &mut [f64],
+    h_out: &mut [f64],
+    enu_out: &mut [f64],
+    n: usize,
+)
+    requires {
+        (1 ≤ n) × (n ≤ 4096)
+        × (n ≤ length h_in.now)
+        × (n ≤ length sinp_in.now)
+        × (n ≤ length cosp_in.now)
+        × (n ≤ length sinl_in.now)
+        × (n ≤ length cosl_in.now)
+        × (3 * n ≤ length ecef_out.old)
+        × (n ≤ length z_over_r_out.old)
+        × (n ≤ length r2_out.old)
+        × (n ≤ length h_out.old)
+        × (9 * n ≤ length enu_out.old)
+    }
+    ensures {
+        (length ecef_out.new ≡ length ecef_out.old)
+        × (length z_over_r_out.new ≡ length z_over_r_out.old)
+        × (length r2_out.new ≡ length r2_out.old)
+        × (length h_out.new ≡ length h_out.old)
+        × (length enu_out.new ≡ length enu_out.old)
+    }
+{
+    mrtklib_opt::coords_wgs84_batch_opt(
+        h_in,
+        sinp_in,
+        cosp_in,
+        sinl_in,
+        cosl_in,
+        ecef_out,
+        z_over_r_out,
+        r2_out,
+        h_out,
+        enu_out,
+        n,
+    );
+}

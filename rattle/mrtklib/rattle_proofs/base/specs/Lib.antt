@@ -1,0 +1,69 @@
+-- Exact rational algebraic specifications for MRTKLIB GNSS linear algebra,
+-- LAMBDA integer least-squares transformations, and WGS84 coordinate transforms.
+
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌*◌ as ◌*ℚ◌
+
+-- 2x2 determinant over ℚ.
+abbrev pub det2_q : ℚ → ℚ → ℚ → ℚ → ℚ
+det2_q a b c d = a *ℚ d -ℚ b *ℚ c
+
+-- 2x2 matrix multiplication entries (A * B)_{ij}.
+abbrev pub mat2_mul00_q : ℚ → ℚ → ℚ → ℚ → ℚ
+mat2_mul00_q a00 a01 b00 b10 = a00 *ℚ b00 +ℚ a01 *ℚ b10
+
+abbrev pub mat2_mul01_q : ℚ → ℚ → ℚ → ℚ → ℚ
+mat2_mul01_q a00 a01 b01 b11 = a00 *ℚ b01 +ℚ a01 *ℚ b11
+
+abbrev pub mat2_mul10_q : ℚ → ℚ → ℚ → ℚ → ℚ
+mat2_mul10_q a10 a11 b00 b10 = a10 *ℚ b00 +ℚ a11 *ℚ b10
+
+abbrev pub mat2_mul11_q : ℚ → ℚ → ℚ → ℚ → ℚ
+mat2_mul11_q a10 a11 b01 b11 = a10 *ℚ b01 +ℚ a11 *ℚ b11
+
+-- 2x2 unit lower-triangular L^T * D * L quadratic form entries for L = [[1, 0], [l, 1]], D = diag(d0, d1).
+abbrev pub ldlt2_q00 : ℚ → ℚ → ℚ → ℚ
+ldlt2_q00 d0 d1 l = d0 +ℚ l *ℚ l *ℚ d1
+
+abbrev pub ldlt2_q01 : ℚ → ℚ → ℚ
+ldlt2_q01 d1 l = l *ℚ d1
+
+abbrev pub ldlt2_q10 : ℚ → ℚ → ℚ
+ldlt2_q10 d1 l = d1 *ℚ l
+
+-- 2x2 Joseph-form term (A * P * A^T)_{01} and (A * P * A^T)_{10} for symmetric P (p01 = p10).
+abbrev pub quad2_sym_01_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+quad2_sym_01_q a00 a01 a10 a11 p00 p01 p11 =
+    (a00 *ℚ p00 +ℚ a01 *ℚ p01) *ℚ a10 +ℚ (a00 *ℚ p01 +ℚ a01 *ℚ p11) *ℚ a11
+
+abbrev pub quad2_sym_10_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+quad2_sym_10_q a00 a01 a10 a11 p00 p01 p11 =
+    (a10 *ℚ p00 +ℚ a11 *ℚ p01) *ℚ a00 +ℚ (a10 *ℚ p01 +ℚ a11 *ℚ p11) *ℚ a01
+
+-- xyz2enu 3x3 rotation matrix rows (East, North, Up) in terms of (sp, cp, sl, cl).
+abbrev pub enu_e0_q : ℚ → ℚ
+enu_e0_q sl = 𝟘 -ℚ sl
+
+abbrev pub enu_e1_q : ℚ → ℚ
+enu_e1_q cl = cl
+
+abbrev pub enu_n0_q : ℚ → ℚ → ℚ
+enu_n0_q sp cl = (𝟘 -ℚ sp) *ℚ cl
+
+abbrev pub enu_n1_q : ℚ → ℚ → ℚ
+enu_n1_q sp sl = (𝟘 -ℚ sp) *ℚ sl
+
+abbrev pub enu_u0_q : ℚ → ℚ → ℚ
+enu_u0_q cp cl = cp *ℚ cl
+
+abbrev pub enu_u1_q : ℚ → ℚ → ℚ
+enu_u1_q cp sl = cp *ℚ sl
+
+-- WGS84 flattening eccentricity e2 = f * (2 - f) and pos2ecef equatorial components.
+abbrev pub wgs84_e2_q : ℚ → ℚ
+wgs84_e2_q f = f *ℚ ((𝟙 +ℚ 𝟙) -ℚ f)
+
+abbrev pub ecef_x_q : ℚ → ℚ → ℚ → ℚ → ℚ
+ecef_x_q v h cp cl = (v +ℚ h) *ℚ cp *ℚ cl
+
+abbrev pub ecef_y_q : ℚ → ℚ → ℚ → ℚ → ℚ
+ecef_y_q v h cp sl = (v +ℚ h) *ℚ cp *ℚ sl

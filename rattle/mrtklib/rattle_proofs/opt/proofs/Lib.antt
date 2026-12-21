@@ -1,0 +1,80 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.dsp_core.specs.Lemmas.Canon use
+    add-canon-l, add-canon-r, div-canon-l, div-canon-r, mul-canon-l, mul-canon-r, sqrt-canon,
+    sub-canon-l, sub-canon-r
+from Rattle.dsp_core.specs.Lemmas.SimdLanes64 use simd_op64, simd_sqrt64
+use Rattle.mrtklib_opt.crate.needs
+from Rattle.mrtklib_opt.specs use
+    clane_f64, lane_f64, mrtk_mac64, mrtk_msub64, mrtk_scale_add64, mrtk_wgs84_sinp64,
+    mrtk_wgs84_v64, mrtk_wgs84_znext64
+from RattleIeee.Arithmetic use add, div, mul, sqrt, sub
+from RattleIeee.Float use binary64
+
+pub ruleset default_tactic =
+    ( with_elements, auto, lanes, at_set_same, at_set_other
+    , add-canon-l, add-canon-r, sub-canon-l, sub-canon-r
+    , mul-canon-l, mul-canon-r, div-canon-l, div-canon-r, sqrt-canon )
+
+pub mac_f64x4-returns {𝓁} : needs.mac_f64x4-returns-goal {𝓁}
+mac_f64x4-returns known l lt =
+    let hp = simd_op64 (mul binary64) known.args.a known.args.b known.mul-prod.result l known.mul-prod.ensures.value omega omega in
+    let ha = simd_op64 (add binary64) known.args.acc known.mul-prod.result known.add.result l known.add.ensures.value omega omega in
+    let cr = add-canon-r binary64 (lane_f64 known.args.acc l) (lane_f64 known.mul-prod.result l) in
+    grind_qf only (hp, ha, cr)
+
+pub msub_f64x4-returns {𝓁} : needs.msub_f64x4-returns-goal {𝓁}
+msub_f64x4-returns known l lt =
+    let hp = simd_op64 (mul binary64) known.args.a known.args.b known.mul-prod.result l known.mul-prod.ensures.value omega omega in
+    let hs = simd_op64 (sub binary64) known.args.acc known.mul-prod.result known.sub.result l known.sub.ensures.value omega omega in
+    let cr = sub-canon-r binary64 (lane_f64 known.args.acc l) (lane_f64 known.mul-prod.result l) in
+    grind_qf only (hp, hs, cr)
+
+pub scale_add_f64x4-returns {𝓁} : needs.scale_add_f64x4-returns-goal {𝓁}
+scale_add_f64x4-returns known l lt =
+    let had = simd_op64 (mul binary64) known.args.alpha known.args.d known.mul-ad.result l known.mul-ad.ensures.value omega omega in
+    let hbc = simd_op64 (mul binary64) known.args.beta known.args.c known.mul-bc.result l known.mul-bc.ensures.value omega omega in
+    let hsum = simd_op64 (add binary64) known.mul-ad.result known.mul-bc.result known.add.result l known.add.ensures.value omega omega in
+    let cal = add-canon-l binary64 (lane_f64 known.mul-ad.result l) (lane_f64 known.mul-bc.result l) in
+    let car = add-canon-r binary64 (clane_f64 known.mul-ad.result l) (lane_f64 known.mul-bc.result l) in
+    grind_qf only (had, hbc, hsum, cal, car)
+
+pub wgs84_iter_f64x4-returns {𝓁} : needs.wgs84_iter_f64x4-returns-goal {𝓁}
+wgs84_iter_f64x4-returns known l lt =
+    let hzz = simd_op64 (mul binary64) known.args.z known.args.z known.mul-zz.result l known.mul-zz.ensures.value omega omega in
+    let hr2zz = simd_op64 (add binary64) known.args.r2 known.mul-zz.result known.add-r2_zz.result l known.add-r2_zz.ensures.value omega omega in
+    let c1 = add-canon-r binary64 (lane_f64 known.args.r2 l) (lane_f64 known.mul-zz.result l) in
+    let hhyp = simd_sqrt64 known.add-r2_zz.result known.sqrt-hyp.result l known.sqrt-hyp.ensures.value omega in
+    let c2 = sqrt-canon binary64 (lane_f64 known.add-r2_zz.result l) in
+    let hsinp = simd_op64 (div binary64) known.args.z known.sqrt-hyp.result known.div-sinp.result l known.div-sinp.ensures.value omega omega in
+    let c3 = div-canon-r binary64 (lane_f64 known.args.z l) (lane_f64 known.sqrt-hyp.result l) in
+    let he2s = simd_op64 (mul binary64) known.args.e2 known.div-sinp.result known.mul-e2s.result l known.mul-e2s.ensures.value omega omega in
+    let c4 = mul-canon-r binary64 (lane_f64 known.args.e2 l) (lane_f64 known.div-sinp.result l) in
+    let he2s2 = simd_op64 (mul binary64) known.mul-e2s.result known.div-sinp.result known.mul-e2s2.result l known.mul-e2s2.ensures.value omega omega in
+    let c5 = mul-canon-l binary64 (lane_f64 known.mul-e2s.result l) (lane_f64 known.div-sinp.result l) in
+    let c6 = mul-canon-r binary64 (clane_f64 known.mul-e2s.result l) (lane_f64 known.div-sinp.result l) in
+    let h1m = simd_op64 (sub binary64) known.args.one known.mul-e2s2.result known.sub-one_m.result l known.sub-one_m.ensures.value omega omega in
+    let c7 = sub-canon-r binary64 (lane_f64 known.args.one l) (lane_f64 known.mul-e2s2.result l) in
+    let hden = simd_sqrt64 known.sub-one_m.result known.sqrt-den.result l known.sqrt-den.ensures.value omega in
+    let c8 = sqrt-canon binary64 (lane_f64 known.sub-one_m.result l) in
+    let hv = simd_op64 (div binary64) known.args.re known.sqrt-den.result known.div-v.result l known.div-v.ensures.value omega omega in
+    let c9 = div-canon-r binary64 (lane_f64 known.args.re l) (lane_f64 known.sqrt-den.result l) in
+    let hve2 = simd_op64 (mul binary64) known.div-v.result known.args.e2 known.mul-ve2.result l known.mul-ve2.ensures.value omega omega in
+    let c10 = mul-canon-l binary64 (lane_f64 known.div-v.result l) (lane_f64 known.args.e2 l) in
+    let hve2s = simd_op64 (mul binary64) known.mul-ve2.result known.div-sinp.result known.mul-ve2s.result l known.mul-ve2s.ensures.value omega omega in
+    let c11 = mul-canon-l binary64 (lane_f64 known.mul-ve2.result l) (lane_f64 known.div-sinp.result l) in
+    let c12 = mul-canon-r binary64 (clane_f64 known.mul-ve2.result l) (lane_f64 known.div-sinp.result l) in
+    let hz = simd_op64 (add binary64) known.args.rz known.mul-ve2s.result known.add-z_next.result l known.add-z_next.ensures.value omega omega in
+    let c13 = add-canon-r binary64 (lane_f64 known.args.rz l) (lane_f64 known.mul-ve2s.result l) in
+    ( grind_qf only (hzz, hr2zz, c1, hhyp, c2, hsinp, c3, he2s, c4, he2s2, c5, c6, h1m, c7, hden, c8, hv, c9)
+    , grind_qf only (hzz, hr2zz, c1, hhyp, c2, hsinp, c3, he2s, c4, he2s2, c5, c6, h1m, c7, hden, c8, hv, c9, hve2, c10, hve2s, c11, c12, hz, c13) )
+
+pub filter_opt-in_bounds-p-3 {𝓁} : needs.filter_opt-in_bounds-p-3-goal {𝓁}
+filter_opt-in_bounds-p-3 known =
+    let h1 = known.loop-si.invariant.5 known.loop-ui.ui known.loop-ui-test.is in
+    let h2 = known.loop-si.invariant.5 known.loop-uj.uj known.loop-uj-test.is in
+    grind (h1, h2, with_elements)
